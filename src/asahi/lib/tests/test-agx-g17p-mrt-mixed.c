@@ -3228,17 +3228,61 @@ test_g18g_layered_msaa_mrt_bg(void)
          }
       }
 
-      /* Spilling layered MSAA layout stays refused for mixed_mrt BG. */
+      /* Resident wide layered MSAA layout (> 16 B/sample, still within the
+       * 32 KiB layered tile budget) must stay refused because the kernel
+       * admits only 8 or 16 bytes per layered sample. */
+      static const enum pipe_format wide_fmts[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      struct agx_tilebuffer_layout wide_tib =
+         agx_build_tilebuffer_layout_resident(wide_fmts, 8, samples, true,
+                                              32, 32768, 2048, 0);
+      CHECK(wide_tib.layered && !agx_tilebuffer_spills(&wide_tib) &&
+            wide_tib.sample_size_B == 32);
+      struct agx_bg_eot_key wide_bg = {
+         .tib = wide_tib,
+         .mixed_mrt = true,
+      };
+      for (unsigned rt = 0; rt < 8; ++rt)
+         wide_bg.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part wide_part = {0};
+      CHECK(!agx_compile_background_shader(&dev, &wide_bg, &wide_part));
+      free(wide_part.binary);
+
+      /* Preserve the existing non-layered > 16 B/sample admission. */
+      struct agx_tilebuffer_layout nonlayered_wide_tib =
+         agx_build_tilebuffer_layout_resident(wide_fmts, 8, samples, false,
+                                              32, 32768, 2048, 0);
+      CHECK(!nonlayered_wide_tib.layered &&
+            !agx_tilebuffer_spills(&nonlayered_wide_tib) &&
+            nonlayered_wide_tib.sample_size_B == 32);
+      struct agx_bg_eot_key nonlayered_wide_bg = {
+         .tib = nonlayered_wide_tib,
+         .mixed_mrt = true,
+      };
+      for (unsigned rt = 0; rt < 8; ++rt)
+         nonlayered_wide_bg.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part nonlayered_wide_part = {0};
+      CHECK(agx_compile_background_shader(&dev, &nonlayered_wide_bg,
+                                          &nonlayered_wide_part));
+      free(nonlayered_wide_part.binary);
+
+      /* Direct raw spilled layered MSAA layout stays refused. */
       static const enum pipe_format spill_fmts[AGX_MAX_RENDER_TARGETS] = {
-         PIPE_FORMAT_R32G32B32A32_FLOAT,
-         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM,
          PIPE_FORMAT_R32G32B32A32_FLOAT,
          PIPE_FORMAT_R32G32B32A32_FLOAT,
       };
       struct agx_tilebuffer_layout spill_tib =
          agx_build_tilebuffer_layout_resident(spill_fmts, 4, samples, true,
-                                              32, 32768, 2048, 0);
-      CHECK(spill_tib.layered && agx_tilebuffer_spills(&spill_tib));
+                                              16, 32768, 2048, 0);
+      CHECK(spill_tib.layered && agx_tilebuffer_spills(&spill_tib) &&
+            !spill_tib.spilled[0] && !spill_tib.spilled[1] &&
+            spill_tib.spilled[2] && spill_tib.spilled[3]);
       struct agx_bg_eot_key spill_bg = {
          .tib = spill_tib,
          .mixed_mrt = true,
@@ -3248,6 +3292,56 @@ test_g18g_layered_msaa_mrt_bg(void)
       struct agx_shader_part spill_part = {0};
       CHECK(!agx_compile_background_shader(&dev, &spill_bg, &spill_part));
       free(spill_part.binary);
+
+      /* hk_m5_mrt_tile_layout strips spilled targets from the key before
+       * calling agx_compile_background_shader(). Once reduced, a resident
+       * <= 16 B/sample subset compiles cleanly while a reduced > 16 B/sample
+       * resident subset stays refused. */
+      struct agx_tilebuffer_layout reduced_tib = spill_tib;
+      for (unsigned rt = 0; rt < 4; ++rt) {
+         if (reduced_tib.spilled[rt]) {
+            reduced_tib.spilled[rt] = false;
+            reduced_tib.logical_format[rt] = PIPE_FORMAT_NONE;
+         }
+      }
+      CHECK(reduced_tib.layered && !agx_tilebuffer_spills(&reduced_tib) &&
+            reduced_tib.sample_size_B <= 16);
+      struct agx_bg_eot_key reduced_bg = {
+         .tib = reduced_tib,
+         .mixed_mrt = true,
+      };
+      reduced_bg.op[0] = AGX_BG_LOAD;
+      reduced_bg.op[1] = AGX_BG_LOAD;
+      struct agx_shader_part reduced_part = {0};
+      CHECK(agx_compile_background_shader(&dev, &reduced_bg, &reduced_part));
+      free(reduced_part.binary);
+
+      static const enum pipe_format wide_spill_fmts[AGX_MAX_RENDER_TARGETS] = {
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32G32B32A32_FLOAT,
+      };
+      struct agx_tilebuffer_layout wide_spill_tib =
+         agx_build_tilebuffer_layout_resident(wide_spill_fmts, 6, samples, true,
+                                              32, 32768, 2048, 0);
+      CHECK(wide_spill_tib.layered && agx_tilebuffer_spills(&wide_spill_tib) &&
+            wide_spill_tib.spilled[5] && wide_spill_tib.sample_size_B > 16);
+      for (unsigned rt = 0; rt < 6; ++rt) {
+         if (wide_spill_tib.spilled[rt]) {
+            wide_spill_tib.spilled[rt] = false;
+            wide_spill_tib.logical_format[rt] = PIPE_FORMAT_NONE;
+         }
+      }
+      struct agx_bg_eot_key wide_reduced_bg = {
+         .tib = wide_spill_tib,
+         .mixed_mrt = true,
+      };
+      for (unsigned rt = 0; rt < 5; ++rt)
+         wide_reduced_bg.op[rt] = AGX_BG_LOAD;
+      struct agx_shader_part wide_reduced_part = {0};
+      CHECK(!agx_compile_background_shader(&dev, &wide_reduced_bg,
+                                           &wide_reduced_part));
+      free(wide_reduced_part.binary);
    }
 
    return 0;
