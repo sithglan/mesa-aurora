@@ -3272,22 +3272,22 @@ test_g18g_layered_msaa_mrt_bg(void)
 
       /* Direct raw spilled layered MSAA layout stays refused. */
       static const enum pipe_format spill_fmts[AGX_MAX_RENDER_TARGETS] = {
-         PIPE_FORMAT_R8G8B8A8_UNORM,
-         PIPE_FORMAT_R8G8B8A8_UNORM,
-         PIPE_FORMAT_R32G32B32A32_FLOAT,
-         PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
       };
       struct agx_tilebuffer_layout spill_tib =
-         agx_build_tilebuffer_layout_resident(spill_fmts, 4, samples, true,
+         agx_build_tilebuffer_layout_resident(spill_fmts, 6, samples, true,
                                               16, 32768, 2048, 0);
       CHECK(spill_tib.layered && agx_tilebuffer_spills(&spill_tib) &&
             !spill_tib.spilled[0] && !spill_tib.spilled[1] &&
-            spill_tib.spilled[2] && spill_tib.spilled[3]);
+            !spill_tib.spilled[2] && !spill_tib.spilled[3] &&
+            spill_tib.spilled[4] && spill_tib.spilled[5]);
       struct agx_bg_eot_key spill_bg = {
          .tib = spill_tib,
          .mixed_mrt = true,
       };
-      for (unsigned rt = 0; rt < 4; ++rt)
+      for (unsigned rt = 0; rt < 6; ++rt)
          spill_bg.op[rt] = AGX_BG_LOAD;
       struct agx_shader_part spill_part = {0};
       CHECK(!agx_compile_background_shader(&dev, &spill_bg, &spill_part));
@@ -3298,7 +3298,7 @@ test_g18g_layered_msaa_mrt_bg(void)
        * <= 16 B/sample subset compiles cleanly while a reduced > 16 B/sample
        * resident subset stays refused. */
       struct agx_tilebuffer_layout reduced_tib = spill_tib;
-      for (unsigned rt = 0; rt < 4; ++rt) {
+      for (unsigned rt = 0; rt < 6; ++rt) {
          if (reduced_tib.spilled[rt]) {
             reduced_tib.spilled[rt] = false;
             reduced_tib.logical_format[rt] = PIPE_FORMAT_NONE;
@@ -3310,22 +3310,24 @@ test_g18g_layered_msaa_mrt_bg(void)
          .tib = reduced_tib,
          .mixed_mrt = true,
       };
-      reduced_bg.op[0] = AGX_BG_LOAD;
-      reduced_bg.op[1] = AGX_BG_LOAD;
+      for (unsigned rt = 0; rt < 4; ++rt)
+         reduced_bg.op[rt] = AGX_BG_LOAD;
       struct agx_shader_part reduced_part = {0};
       CHECK(agx_compile_background_shader(&dev, &reduced_bg, &reduced_part));
       free(reduced_part.binary);
 
       static const enum pipe_format wide_spill_fmts[AGX_MAX_RENDER_TARGETS] = {
-         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
-         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
-         PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R32G32B32A32_FLOAT,
+         PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+         PIPE_FORMAT_R8G8B8A8_UNORM,     PIPE_FORMAT_R8G8B8A8_UNORM,
       };
       struct agx_tilebuffer_layout wide_spill_tib =
          agx_build_tilebuffer_layout_resident(wide_spill_fmts, 6, samples, true,
                                               32, 32768, 2048, 0);
       CHECK(wide_spill_tib.layered && agx_tilebuffer_spills(&wide_spill_tib) &&
-            wide_spill_tib.spilled[5] && wide_spill_tib.sample_size_B > 16);
+            !wide_spill_tib.spilled[0] && !wide_spill_tib.spilled[3] &&
+            wide_spill_tib.spilled[4] && wide_spill_tib.spilled[5] &&
+            wide_spill_tib.sample_size_B > 16);
       for (unsigned rt = 0; rt < 6; ++rt) {
          if (wide_spill_tib.spilled[rt]) {
             wide_spill_tib.spilled[rt] = false;
@@ -3336,7 +3338,7 @@ test_g18g_layered_msaa_mrt_bg(void)
          .tib = wide_spill_tib,
          .mixed_mrt = true,
       };
-      for (unsigned rt = 0; rt < 5; ++rt)
+      for (unsigned rt = 0; rt < 4; ++rt)
          wide_reduced_bg.op[rt] = AGX_BG_LOAD;
       struct agx_shader_part wide_reduced_part = {0};
       CHECK(!agx_compile_background_shader(&dev, &wide_reduced_bg,
