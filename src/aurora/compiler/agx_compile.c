@@ -33188,7 +33188,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                     out->nr_gprs > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS) ||
                    (nir->info.stage == MESA_SHADER_COMPUTE &&
                     out->nr_gprs >
-                       (!g18g_main && key->optional_spills &&
+                       (key->optional_spills &&
                               !(out->sampled_cap_dense && !agx_nir_has_loop(nir) &&
                                 out->nr_gprs > 112)
                            ? 104u
@@ -33691,7 +33691,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          m5_compute && !agx3b_main && !out->uses_ray_traversal &&
          out->sampled_cap_dense;
       const bool m5_loose_tex_remat =
-         m5_compute && !agx3b_main && !g18g_main && key->optional_spills &&
+         m5_compute && !agx3b_main && key->optional_spills &&
          !out->uses_ray_traversal && !out->sampled_cap_dense && !spilling &&
          !agx_effective_scratch_B(out) && out->stats.texture_operations > 0;
       unsigned remat_cap = 0;

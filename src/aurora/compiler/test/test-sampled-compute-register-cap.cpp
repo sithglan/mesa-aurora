@@ -2573,8 +2573,20 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
    EXPECT_LE(loose.info.stats.cf_drains, base.info.stats.cf_drains);
    EXPECT_GT(agx_occupancy_for_register_count(loose.info.nr_gprs).max_threads,
              agx_occupancy_for_register_count(base.info.nr_gprs).max_threads);
-   /* G18G and pure non-texture AGX3C compute must remain untouched. */
-   EXPECT_EQ(g18g_opt.info.nr_gprs, g18g_base.info.nr_gprs);
+   /* G18G (emit_agx3d) now also lifts loose sampled compute shaders cleanly,
+    * while pure non-texture AGX3C compute stays untouched by m5_loose_tex_remat. */
+   EXPECT_FALSE(g18g_base.info.sampled_cap_dense);
+   EXPECT_FALSE(g18g_opt.info.sampled_cap_dense);
+   EXPECT_EQ(g18g_opt.info.scratch_size, 0u);
+   EXPECT_EQ(g18g_opt.info.stats.spills, 0u);
+   EXPECT_EQ(g18g_opt.info.stats.fills, 0u);
+   EXPECT_LE(g18g_opt.info.stats.texture_operations,
+             g18g_base.info.stats.texture_operations);
+   EXPECT_LE(g18g_opt.info.device_loads, g18g_base.info.device_loads);
+   EXPECT_LE(g18g_opt.info.stats.carriers, g18g_base.info.stats.carriers);
+   EXPECT_LE(g18g_opt.info.stats.cf_drains, g18g_base.info.stats.cf_drains);
+   EXPECT_GT(agx_occupancy_for_register_count(g18g_opt.info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(g18g_base.info.nr_gprs).max_threads);
    EXPECT_EQ(notex_opt.info.nr_gprs, notex_base.info.nr_gprs);
 
    free(base.binary);
