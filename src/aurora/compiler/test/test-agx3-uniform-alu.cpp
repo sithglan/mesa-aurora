@@ -265,12 +265,13 @@ TEST(AGX3FetchBanks, MultisampleRetirementPreservesPendingR0)
 TEST(AGX3FetchBanks, ImageRetirementPreservesPendingR0)
 {
    /* Image reads stage from half 16 and have six operand banks: the seventh
-    * read recycles the first bank while the second read's r0 is in flight,
-    * and carries the retirement on its own coordinates. */
+    * read recycles the first bank while the second read's r0 is in flight.
+    * On AGX3C (M5), the bank retirement folds onto the seventh read's first
+    * staging COPY directly without touching r0 or emitting a wait carrier. */
    unsigned r0 = ~0u, coords = ~0u;
    retirement_carriers(false, 7, &r0, &coords);
    EXPECT_EQ(r0, 0u);
-   EXPECT_EQ(coords, 1u);
+   EXPECT_EQ(coords, 0u);
 }
 
 static agx_instr *

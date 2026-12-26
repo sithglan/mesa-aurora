@@ -2520,14 +2520,11 @@ agx3_emit_texture_fetch_g17g(struct util_dynarray *emission,
       }
    } else if (stage_coordinates) {
       uint16_t staging_wait = wait_mask;
-      /* COPY carries one wait bit, while the image coordinates and heap
-       * index may have several independent producers. A runtime LOD's
-       * PACK_SMPIR can consume their combined mask; an immediate-level
-       * read has no such instruction. Retire only those operand producers
-       * before publishing its coordinates.
+      /* AGX3B COPY carries one wait bit, while the image coordinates and heap
+       * index may have several independent producers. On AGX3C, COPY encodes
+       * the full 8-bit wait mask directly.
        */
-      if (((enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_IMAGE_LOAD) ||
-           enc == AGX_ISA_ENCODING_AGX3C) &&
+      if (enc == AGX_ISA_ENCODING_AGX3B && I->op == AGX_OPCODE_IMAGE_LOAD &&
           !register_lod && util_bitcount(staging_wait) > 1) {
          if (!agx3_retire_slots_noop(emission, enc, staging_wait)) {
             if (why)
@@ -2978,10 +2975,15 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
     * pending write of them; the staging COPYs right after it wait for the
     * same producers. */
    if (bank_retire) {
-      if (!agx3_retire_wait_on(emission, enc, I->src[0],
-                               bank_retire | wait_mask))
-         return false;
-      wait_mask = 0;
+      if (m5 && !reuse && stage_coordinates && !register_lod) {
+         wait_mask |= bank_retire;
+         bank_retire = 0;
+      } else {
+         if (!agx3_retire_wait_on(emission, enc, I->src[0],
+                                  bank_retire | wait_mask))
+            return false;
+         wait_mask = 0;
+      }
    }
    if (staged_end)
       *staged_end = banked_read ? staging_coord + bank_span : bank_span;
@@ -3061,26 +3063,30 @@ agx3_emit_texture_fetch(struct util_dynarray *emission,
        * (dEQP-VK.binding_model.descriptorset_random.*.frag.ialimit*).
        * Retire the whole wait on the coordinates first, as for a bank
        * retired above. */
-      if (bank_waited & staging_wait &
-          (uint16_t)~(staging_wait & (uint16_t)(~staging_wait + 1u))) {
+      if (!m5 && (bank_waited & staging_wait &
+                  (uint16_t)~(staging_wait & (uint16_t)(~staging_wait + 1u)))) {
          if (!agx3_retire_wait_on(emission, enc, I->src[0], staging_wait))
             return false;
          staging_wait = 0;
       }
-      /* The staging COPY carries one wait bit. A fetch whose operands come
-       * from several scoreboard slots repeats the first coordinate copy, one
-       * outstanding bit each; every repeat writes the same register from the
-       * same source, so the last leaves the right value. The source stays
-       * live until the final repeat. */
+      /* AGX3B staging COPY carries one wait bit, so a fetch whose operands
+       * come from several scoreboard slots repeats the first coordinate copy,
+       * one outstanding bit each. On AGX3C (M5), COPY encodes the full 8-bit
+       * wait mask directly in a single instruction. */
       uint16_t pending_wait = staging_wait;
       for (unsigned i = 0; i < plain_coords; i++) {
        const unsigned reps =
-          (i == 0) ? MAX2(util_bitcount(pending_wait), 1u) : 1u;
+          (i == 0 && !m5) ? MAX2(util_bitcount(pending_wait), 1u) : 1u;
        for (unsigned rep = 0; rep < reps; rep++) {
          uint16_t wait_bit = 0;
          if (pending_wait) {
-            wait_bit = (uint16_t)(pending_wait & (~pending_wait + 1u));
-            pending_wait &= (uint16_t)~wait_bit;
+            if (m5) {
+               wait_bit = pending_wait;
+               pending_wait = 0;
+            } else {
+               wait_bit = (uint16_t)(pending_wait & (~pending_wait + 1u));
+               pending_wait &= (uint16_t)~wait_bit;
+            }
          }
          uint8_t copy[AGX3_TEX_MAX_LENGTH], copy_len = 0;
          const agx_index coord = agx3_tex_coord(I, i);
@@ -3353,7 +3359,8 @@ agx3_image_write_alloc_bank_slot_max(struct util_dynarray *emission,
                                      uint16_t wait_mask, uint16_t hard_avoid,
                                      uint16_t soft_avoid,
                                      uint16_t *outstanding, uint16_t *bank_out,
-                                     uint8_t *slot_out, uint16_t *retired_out)
+                                     uint8_t *slot_out, uint16_t *retired_out,
+                                     uint16_t *folded_wait_out)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = max_slots ? max_slots : (m5 ? 8u : 6u);
@@ -3362,6 +3369,7 @@ agx3_image_write_alloc_bank_slot_max(struct util_dynarray *emission,
    uint16_t bank = 0;
    uint8_t slot = 1;
    uint16_t retire = 0;
+   uint16_t folded = 0;
 
    if (banks) {
       agx3_staging_release(banks, *outstanding);
@@ -3424,10 +3432,15 @@ agx3_image_write_alloc_bank_slot_max(struct util_dynarray *emission,
       }
 
       if (retire) {
-         if (!agx3_retire_slots_noop(emission, enc, retire))
+         const uint16_t slot_bit = (uint16_t)(1u << (slot - 1));
+         if (folded_wait_out && m5 && !(retire & slot_bit)) {
+            folded = retire;
+            retire = 0;
+         } else if (!agx3_retire_slots_noop(emission, enc, retire)) {
             return false;
-         *outstanding &= (uint16_t)~retire;
-         agx3_staging_forget(banks, retire);
+         }
+         *outstanding &= (uint16_t)~(retire | folded);
+         agx3_staging_forget(banks, (uint16_t)(retire | folded));
       }
       /* The write's own slot also names the bank it now holds. */
       agx3_staging_forget(banks, 1u << (slot - 1));
@@ -3440,6 +3453,8 @@ agx3_image_write_alloc_bank_slot_max(struct util_dynarray *emission,
    *slot_out = slot;
    if (retired_out)
       *retired_out = retire;
+   if (folded_wait_out)
+      *folded_wait_out = folded;
    return true;
 }
 
@@ -3451,11 +3466,13 @@ agx3_image_write_alloc_bank_slot(struct util_dynarray *emission,
                                  uint16_t wait_mask, uint16_t hard_avoid,
                                  uint16_t soft_avoid,
                                  uint16_t *outstanding, uint16_t *bank_out,
-                                 uint8_t *slot_out, uint16_t *retired_out)
+                                 uint8_t *slot_out, uint16_t *retired_out,
+                                 uint16_t *folded_wait_out)
 {
    return agx3_image_write_alloc_bank_slot_max(
       emission, enc, heap_state, banks, bank_floor, bank_limit, 0, wait_mask,
-      hard_avoid, soft_avoid, outstanding, bank_out, slot_out, retired_out);
+      hard_avoid, soft_avoid, outstanding, bank_out, slot_out, retired_out,
+      folded_wait_out);
 }
 
 static bool
@@ -3556,23 +3573,21 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
     * slot when done, so a bank stays held until its write's slot has been
     * waited; consecutive writes (and a write after a texture read) stage in
     * distinct banks, as Apple's do. The resolved-PBE forms below keep bank 0
-    * and slot 1. */
-   if (m5 && util_bitcount(wait_mask) > 1) {
-      if (!agx3_retire_slots_noop(emission, enc, wait_mask))
-         return false;
-      *outstanding &= (uint16_t)~wait_mask;
-      wait_mask = 0;
-   }
+    * and slot 1. On AGX3C (M5), the first staging COPY/direct-stage op encodes
+    * the full 8-bit wait mask directly. */
    uint16_t bank = 0;
    uint8_t slot = 1;
+   uint16_t folded_bank_wait = 0;
    if (preallocated_inline) {
       bank = inline_bank;
       slot = inline_slot;
    } else if (!agx3_image_write_alloc_bank_slot(
                  emission, enc, heap_state, banks, bank_floor, bank_limit,
-                 wait_mask, 0, 0, outstanding, &bank, &slot, NULL)) {
+                 wait_mask, 0, 0, outstanding, &bank, &slot, NULL,
+                 m5 ? &folded_bank_wait : NULL)) {
       return false;
    }
+   wait_mask |= folded_bank_wait;
 
    struct util_dynarray staged;
    util_dynarray_init(&staged, NULL);
@@ -3850,16 +3865,12 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
 
    agx3_staging_release(banks, *outstanding);
 
-   /* The first COPY carries the write's dependency. A COPY takes one wait
-    * bit, so a mask with more is retired first, as the G17G fetch path
-    * does. An unrelated producer still outstanding on the write's slot is
-    * retired too: the COPYs signal that slot and imgwci waits on it. The
-    * first write of a program takes slot 1, as kick 19. */
+   /* The first COPY/direct-stage op carries the write's dependency. On AGX3C,
+    * copy/clr/ldimm staging forms accept the full 8-bit wait mask, so multi-
+    * slot waits fold directly onto the first staging op without a carrier.
+    * An unrelated producer still outstanding on the write's slot is retired
+    * first: the COPYs signal that slot and imgwci waits on it. */
    uint16_t copy_wait = wait_mask, retire = 0;
-   if (util_bitcount(copy_wait) > 1) {
-      retire |= copy_wait;
-      copy_wait = 0;
-   }
    uint8_t slot;
    uint16_t slot_bit;
    uint16_t bank = bank_floor;
@@ -3886,7 +3897,11 @@ agx3_emit_storage_image_write_g18g(struct util_dynarray *emission,
       }
       if (!placed) {
          const uint16_t held = agx3_staging_conflicts(banks, bank, bank_span);
-         retire |= held;
+         if (!retire && !(held & slot_bit)) {
+            copy_wait |= held;
+         } else {
+            retire |= held;
+         }
          agx3_staging_forget(banks, held);
       }
    }
@@ -4320,6 +4335,47 @@ agx3_g18g_sample_coord_dest(const agx_instr *I, uint8_t slot, unsigned comp)
    return coord + AGX3_TEX_G18G_Z_WORD;
 }
 
+static bool agx3_sample_has_level_word(enum agx_isa_encoding enc, bool g18g,
+                                       const agx_instr *I);
+
+/* Whether a staged AGX3C texture sample's first staging instruction is a
+ * COPY or direct-stage op (clr/ldimm/copy_uniform), all of which accept a
+ * full 8-bit multi-slot wait mask rather than a single-bit PACK_SMPIR wait. */
+static bool
+agx3_sample_first_stage_multi_wait(enum agx_isa_encoding enc, bool g18g,
+                                   const agx_instr *I, bool reuse_xy,
+                                   bool reuse_grad)
+{
+   if (enc != AGX_ISA_ENCODING_AGX3C || I->query_lod ||
+       I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY)
+      return false;
+   const bool gradient_lod = I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+                             I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
+   if (reuse_xy)
+      return gradient_lod && !reuse_grad &&
+             I->lod_mode == AGX_LOD_MODE_LOD_GRAD;
+   if (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN ||
+       I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)
+      return false;
+   const bool level_word = agx3_sample_has_level_word(enc, g18g, I);
+   const bool explicit_lod = I->lod_mode == AGX_LOD_MODE_LOD_MIN;
+   const bool immediate_lod =
+      explicit_lod && !level_word && I->src[1].type == AGX_INDEX_IMMEDIATE;
+   const bool register_bias =
+      I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS &&
+      (level_word || I->src[1].type != AGX_INDEX_IMMEDIATE);
+   if ((explicit_lod && !immediate_lod) || register_bias) {
+      const bool array = I->dim == AGX_DIM_2D_ARRAY;
+      if (array)
+         return false;
+      /* On G18G, a packed level word stages via COPY; unpacked float LOD/bias
+       * stages via PACK_SMPIR (1-bit wait). */
+      if (!(g18g && level_word))
+         return false;
+   }
+   return true;
+}
+
 static bool
 agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                          enum agx_isa_encoding enc, const agx_instr *I,
@@ -4690,8 +4746,11 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
    }
 
 
-   /* The caller lowers additional required dependencies before staging. */
-   if (wait_mask & (wait_mask - 1))
+   /* The caller lowers additional required dependencies before staging, unless
+    * the first staging op is an AGX3C COPY/direct-stage supporting an 8-bit
+    * multi-slot wait mask. */
+   if ((wait_mask & (wait_mask - 1)) &&
+       !agx3_sample_first_stage_multi_wait(enc, g18g, I, reuse_xy, reuse_grad))
       return agx3_tex_decline(I, __LINE__);
 
    const bool register_operands = !immediate &&
@@ -5771,8 +5830,11 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
        (gather && (I->lod_mode != AGX_LOD_MODE_AUTO_LOD || three_d)))
       return agx3_tex_decline(I, __LINE__);
 
-   /* The caller lowers additional required dependencies before staging. */
-   if (wait_mask & (wait_mask - 1))
+   /* The caller lowers additional required dependencies before staging, unless
+    * the first staging op is an AGX3C COPY/direct-stage supporting an 8-bit
+    * multi-slot wait mask. */
+   if ((wait_mask & (wait_mask - 1)) &&
+       !agx3_sample_first_stage_multi_wait(enc, g18g, I, reuse_xy, reuse_grad))
       return agx3_tex_decline(I, __LINE__);
 
    const bool register_operands = !immediate &&
@@ -19520,18 +19582,27 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      const unsigned max_slots =
                         g18g_inline ? AGX3_IMAGE_WRITE_G18G_MAX_SLOT : 0u;
                      uint16_t retired = 0;
+                     uint16_t folded = 0;
                      uint16_t out_tmp = outstanding_here;
                      if (!agx3_image_write_alloc_bank_slot_max(
                             emission, enc, true, &staging_banks,
                             floor, bank_limit, max_slots, 0, hard_avoid,
                             soft_avoid, &out_tmp, &inline_bank, &inline_slot,
-                            &retired))
+                            &retired,
+                            enc == AGX_ISA_ENCODING_AGX3C ? &folded : NULL))
                         AGX3_REFUSE(I);
-                     outstanding &= (uint16_t)~retired;
+                     outstanding &= (uint16_t)~(retired | folded);
                      inline_consumer = C;
                      inline_span = 16;
                      inline_staged_mask = 0;
-                     inline_retired_mask = retired;
+                     inline_retired_mask = retired | folded;
+                     if (folded) {
+                        wait = (wait & (uint16_t)~retired) | folded;
+                        if (loop_depth > 0)
+                           ctx->agx3_loop_folded_staging_waits++;
+                     } else {
+                        wait &= (uint16_t)~inline_retired_mask;
+                     }
                   } else if (C->op == AGX_OPCODE_TEXTURE_SAMPLE) {
                      const uint8_t c_slot = res[c_idx].slot;
                      const bool c_own =
@@ -19653,10 +19724,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         (uint16_t)(1u << (inline_slot - 1));
                      if ((outstanding_here | wait) & slot_bit)
                         staging_wait |= slot_bit;
-                     if (staging_wait) {
+                     const bool fold_inline_wait =
+                        enc == AGX_ISA_ENCODING_AGX3C && staging_wait != 0 &&
+                        !(staging_wait & slot_bit);
+                     if (staging_wait && !fold_inline_wait) {
                         if (!agx3_retire_slots_noop(emission, enc,
                                                     staging_wait))
                            AGX3_REFUSE(I);
+                     }
+                     if (staging_wait) {
                         outstanding &= (uint16_t)~staging_wait;
                         agx3_staging_forget(&staging_banks, staging_wait);
                      }
@@ -19666,9 +19742,17 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      inline_consumer = C;
                      inline_staged_mask = 0;
                      inline_retired_mask = staging_wait;
+                     if (fold_inline_wait) {
+                        wait |= staging_wait;
+                        if (loop_depth > 0)
+                           ctx->agx3_loop_folded_staging_waits++;
+                     } else {
+                        wait &= (uint16_t)~inline_retired_mask;
+                     }
                   } else {
                      AGX3_REFUSE(I);
                   }
+               } else {
                   wait &= (uint16_t)~inline_retired_mask;
                }
                if (!inline_consumer || !inline_slot)
@@ -19731,8 +19815,15 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   agx3_staging_conflicts(&staging_banks, staging_dest, 2) &
                   ~wait;
                if (staging_war) {
-                  if (!agx3_retire_slots_noop(emission, enc, staging_war))
+                  const uint16_t coord_slot_bit =
+                     (uint16_t)(1u << (native_coord_slot - 1));
+                  if (enc == AGX_ISA_ENCODING_AGX3C &&
+                      !(staging_war & coord_slot_bit)) {
+                     wait |= staging_war;
+                  } else if (!agx3_retire_slots_noop(emission, enc,
+                                                     staging_war)) {
                      AGX3_REFUSE(I);
+                  }
                   outstanding &= (uint16_t)~staging_war;
                   agx3_staging_forget(&staging_banks, staging_war);
                }
@@ -20410,10 +20501,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !(fetch_wait & (1u << (slot - 1))))
                   staging_wait |= (uint16_t)(1u << (slot - 1));
                if (staging_wait) {
-                  if (!agx3_retire_result_wait(emission, enc, I,
-                                               fetch_wait | staging_wait))
-                     AGX3_REFUSE(I);
-                  fetch_wait = 0;
+                  if (!register_fetch_lod) {
+                     fetch_wait |= staging_wait;
+                  } else {
+                     if (!agx3_retire_result_wait(emission, enc, I,
+                                                  fetch_wait | staging_wait))
+                        AGX3_REFUSE(I);
+                     fetch_wait = 0;
+                  }
                   outstanding &= (uint16_t)~staging_wait;
                   agx3_staging_forget(&staging_banks, staging_wait);
                }
@@ -20691,9 +20786,21 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 (g18g_colour_level_sample && !g18g_rotated_binding_sample) ||
                 g18g_query_lod_sample) {
                const uint16_t live = outstanding_here;
-               if (live && !agx3_retire_slots_noop(emission, enc, live))
-                  AGX3_REFUSE(I);
-               wait &= (uint16_t)~live;
+               const bool fold_fixed_wait =
+                  live != 0 &&
+                  !g18g_query_lod_sample && !I->agx3_tex_coords_staged &&
+                  !agx_texture_resource(I) && I != inline_consumer &&
+                  agx3_sample_first_stage_multi_wait(
+                     enc, true, I, reuse_xy, reuse_grad);
+               if (fold_fixed_wait) {
+                  wait |= live;
+                  if (loop_depth > 0)
+                     ctx->agx3_loop_folded_staging_waits++;
+               } else {
+                  if (live && !agx3_retire_slots_noop(emission, enc, live))
+                     AGX3_REFUSE(I);
+                  wait &= (uint16_t)~live;
+               }
                outstanding &= (uint16_t)~live;
                agx3_staging_forget(&staging_banks, live);
             } else if (g18g_gradient_sample && reuse_xy && reuse_grad &&
@@ -20916,7 +21023,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   I->dim == AGX_DIM_3D ? 0x7u : 0x3u;
                const bool has_unfused_coord =
                   (inline_staged_mask & full_coord_mask) != full_coord_mask;
-               if (wait && (!has_unfused_coord || (wait & (wait - 1)))) {
+               const bool inline_multi_wait =
+                  agx3_sample_first_stage_multi_wait(
+                     enc, ctx->key->dev.emit_agx3d, I, false, false);
+               if (wait &&
+                   (!has_unfused_coord ||
+                    ((wait & (wait - 1)) && !inline_multi_wait))) {
                   if (!agx3_retire_result_wait(emission, enc, I, wait))
                      AGX3_REFUSE(I);
                   agx3_staging_forget(&staging_banks, wait);
@@ -20981,8 +21093,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      AGX3_REFUSE(I);
                } else if (staged_sample) {
                   const uint16_t combined = wait | staging_wait;
+                  const bool multi_wait_ok =
+                     agx3_sample_first_stage_multi_wait(
+                        enc, ctx->key->dev.emit_agx3d, I, reuse_xy, reuse_grad);
                   const bool can_fold_wait =
-                     combined != 0 && !(combined & (combined - 1)) &&
+                     combined != 0 &&
+                     (!(combined & (combined - 1)) || multi_wait_ok) &&
                      !native_staged_coords &&
                      I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
                      (!reuse_xy ||
@@ -21140,12 +21256,19 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   AGX3_REFUSE(I);
                sample_wait = native_wait;
             }
-            /* A native staging COPY carries one producer wait. Lower only
-             * the extra RAW/WAW dependencies assigned to this sample, using
-             * the same grounded wait carrier as other compound instructions.
-             * Do not drain unrelated outstanding slots or change allocation.
-             * Previously encodable zero/one-wait samples remain unchanged. */
-            if (sample_wait & (sample_wait - 1)) {
+            /* An AGX3B staging COPY carries one producer wait; on AGX3C, COPY
+             * and direct-stage ops carry the full 8-bit wait mask directly.
+             * Lower extra RAW/WAW dependencies on carriers only when the first
+             * emitted op cannot encode a multi-slot wait mask. */
+            const bool sample_multi_wait_ok =
+               staged_sample && !native_staged_coords && !published &&
+               agx3_sample_first_stage_multi_wait(
+                  enc, ctx->key->dev.emit_agx3d, I, reuse_xy, reuse_grad) &&
+               (!is_inline_sample ||
+                (inline_staged_mask &
+                 (I->dim == AGX_DIM_3D ? 0x7u : 0x3u)) !=
+                   (I->dim == AGX_DIM_3D ? 0x7u : 0x3u));
+            if ((sample_wait & (sample_wait - 1)) && !sample_multi_wait_ok) {
                uint16_t staging_wait = sample_wait & -sample_wait;
                if (published) {
                   /* Keep a still-pending publication as SMP's direct
@@ -21172,10 +21295,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 ctx->key->dev.emit_agx3d &&
                 agx3_g17g_staged_block(I, ctx->key->dev.emit_agx3d) &&
                 (outstanding_here & (1u << (slot - 1))) &&
-                !(sample_wait & (1u << (slot - 1))) &&
-                !agx3_retire_slots_noop(emission, enc,
-                                        (uint16_t)(1u << (slot - 1))))
-               AGX3_REFUSE(I);
+                !(sample_wait & (1u << (slot - 1)))) {
+               if (sample_multi_wait_ok)
+                  sample_wait |= (uint16_t)(1u << (slot - 1));
+               else if (!agx3_retire_slots_noop(emission, enc,
+                                                (uint16_t)(1u << (slot - 1))))
+                  AGX3_REFUSE(I);
+            }
             agx3_grad_copy_override =
                (I == pending_grad_sample) ? &pending_grad_ov : NULL;
             pending_grad_sample = NULL;

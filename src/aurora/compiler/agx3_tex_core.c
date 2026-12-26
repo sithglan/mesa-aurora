@@ -1064,7 +1064,7 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
    const unsigned slots = agx_encoding_is_g17_class(enc) ? 8 : 6;
    const uint16_t waits = enc == AGX_ISA_ENCODING_AGX3C ? 0xff : 0x3f;
    if (slot < 1 || slot > slots || (wait_mask & ~waits) ||
-       !one_or_zero(wait_mask))
+       (enc != AGX_ISA_ENCODING_AGX3C && !one_or_zero(wait_mask)))
       return false;
 
    struct agx3_field_kv base[8];
@@ -1078,7 +1078,7 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
       base[nb++] = (struct agx3_field_kv)KV(29, 35);
    }
 
-   struct agx3_field_kv ov[12];
+   struct agx3_field_kv ov[16];
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(5, dest);
    ov[n++] = (struct agx3_field_kv)KV(16, src);
