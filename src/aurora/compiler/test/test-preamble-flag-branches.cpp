@@ -162,10 +162,10 @@ TEST_F(PreambleFlagBranches, PreambleTimeKeepsABranchedFlag)
    EXPECT_FALSE(r.branch_on_word);
 }
 
-/* On non-G18G AGX3C, 1-bit preamble branch flags are widened to clean 32-bit
- * 0/1 words in the already-reserved 2-half slot so main-shader branches
- * compare directly against #0 without a uniform-to-GPR copy. On G18G (AGX3D),
- * where uniform_imm_compare is disabled, the flag stays 1-bit. */
+/* On AGX3C (including G18G / AGX3D, where uniform_imm_compare is enabled),
+ * 1-bit preamble branch flags are widened to clean 32-bit 0/1 words in the
+ * already-reserved 2-half slot so main-shader branches compare directly
+ * against #0 without a uniform-to-GPR copy. */
 TEST_F(PreambleFlagBranches, AGX3CWidensBranchFlagTo32BitWord)
 {
    for (bool agx3d : {false, true}) {
@@ -241,16 +241,11 @@ TEST_F(PreambleFlagBranches, AGX3CWidensBranchFlagTo32BitWord)
       }
 
       EXPECT_TRUE(preexisting_kept_1bit);
-      if (!agx3d) {
-         EXPECT_TRUE(branch_on_word);
-         EXPECT_TRUE(store_word_01);
-         EXPECT_EQ(word_base, store_base);
-         EXPECT_EQ(store_base, 6u);
-      } else {
-         EXPECT_FALSE(branch_on_word);
-         EXPECT_FALSE(store_word_01);
-         EXPECT_TRUE(branch_on_1bit_flag);
-      }
+      EXPECT_TRUE(branch_on_word);
+      EXPECT_TRUE(store_word_01);
+      EXPECT_EQ(word_base, store_base);
+      EXPECT_EQ(store_base, 6u);
+      EXPECT_FALSE(branch_on_1bit_flag);
       ralloc_free(b.shader);
    }
 }

@@ -1354,15 +1354,6 @@ rewrite_cost_g17p(nir_def *def, const void *data)
    return rewrite_cost_impl(def, true, true, true) * weight;
 }
 
-/* G18G (AGX3D) keeps the unweighted AGX3C rewrite cost until qualified. */
-static float
-rewrite_cost_agx3d(nir_def *def, const void *data)
-{
-   if (def->bit_size < 32 && def->num_components > 1)
-      return 1e30f;
-   return rewrite_cost_impl(def, true, false, false);
-}
-
 /* AGX3C publishes constant-program results with 32-bit uniform copies only
  * (agx3_pack_binary), so a narrow vector has no export form there: keep it
  * out of the preamble and let its scalar or 32-bit uses be hoisted instead. */
@@ -3575,16 +3566,12 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
     * for uniform coordinates. Keep their dependent expressions there too;
     * invariant ALU and buffer loads remain eligible for the CProg. */
    options.no_textures = agx3c;
-   const bool agx3c_non_g18g = agx3c && !agx3d;
    if (g17p) {
       options.def_size = def_size_agx3;
       /* The G17P uniform fabs cost is not an M5 witness; keep the
        * generic instruction cost there. */
       options.instr_cost_cb = agx3c ? instr_cost_agx3c : instr_cost_g17p;
-      options.rewrite_cost_cb = agx3c_non_g18g
-                                   ? rewrite_cost_agx3c
-                                   : (agx3c ? rewrite_cost_agx3d
-                                            : rewrite_cost_g17p);
+      options.rewrite_cost_cb = agx3c ? rewrite_cost_agx3c : rewrite_cost_g17p;
    }
    /* Reserve four halfwords below the usual 480 for fog constants.
     * Preserve any tighter limit supplied by the caller. */
@@ -3665,18 +3652,18 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
          }
       }
       nir_divergence_analysis(nir);
+      /* G18G (AGX3D) keeps texture/sampler uniform handles paired, so retain
+       * allow_mixed_handles = false there. */
       options.avoid_instr_cb =
-         agx3c_non_g18g ? agx3c_avoid_zero_hi_pack : agx3d_avoid_zero_hi_pack;
-      if (agx3c_non_g18g) {
-         nir_metadata_require(nir_shader_get_entrypoint(nir),
-                              nir_metadata_block_index);
-         branches = surviving_branches(nir, &options, sizes, flatten);
-         weight_ctx.branches = branches;
-         weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
-         weight_ctx.min_weight = min_execution_weight(nir);
-         weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
-         options.cb_data = &weight_ctx;
-      }
+         agx3d ? agx3d_avoid_zero_hi_pack : agx3c_avoid_zero_hi_pack;
+      nir_metadata_require(nir_shader_get_entrypoint(nir),
+                           nir_metadata_block_index);
+      branches = surviving_branches(nir, &options, sizes, flatten);
+      weight_ctx.branches = branches;
+      weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
+      weight_ctx.min_weight = min_execution_weight(nir);
+      weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
+      options.cb_data = &weight_ctx;
    }
    bool speculative = false;
    struct set *promoted_speculative = NULL;
@@ -3722,7 +3709,7 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
 
    if (progress && g17p)
       NIR_PASS(_, nir, agx_nir_export_select_flags_as_halves, false);
-   if (progress && agx3c_non_g18g)
+   if (progress && agx3c)
       NIR_PASS(_, nir, widen_agx3c_branch_flag_exports);
    if (progress && g17p && !agx3c)
       NIR_PASS(_, nir, widen_half_exports);

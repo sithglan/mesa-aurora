@@ -35719,14 +35719,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        * without crowding the low file with load bases. */
       unsigned push_count = info->push_count;
       const bool place_store_bases_low =
-         key->dev.encoding == AGX_ISA_ENCODING_AGX3C && !key->dev.emit_agx3d;
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       /* Branch flags compare in place from the low file on both AGX3
-       * encodings (AGX3C !emit_agx3d across all stages); select flags on
-       * AGX3B. */
+       * encodings (AGX3C/AGX3D across all stages); select flags on AGX3B. */
       const bool place_branch_flags_low =
-         is_agx3b ||
-         (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          (!key->dev.emit_agx3d || nir->info.stage == MESA_SHADER_COMPUTE));
+         is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       const unsigned max_preamble_allocated =
          (is_agx3 && nir->info.stage == MESA_SHADER_FRAGMENT)
             ? AGX3B_FRAGMENT_PREAMBLE_LIMIT
@@ -35739,8 +35736,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                place_store_bases_low, place_branch_flags_low, is_agx3b,
                is_agx3b || place_store_bases_low);
       info->push_count = push_count;
-      if ((is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-          !key->dev.emit_agx3d) {
+      if (is_agx3b || key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
          NIR_PASS(post_opt_progress, nir,
                   agx_nir_shrink_high_zero_hi_preamble_exports,
                   key->reserved_preamble,
