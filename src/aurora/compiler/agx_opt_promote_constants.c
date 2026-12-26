@@ -806,10 +806,17 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
         I->op == AGX_OPCODE_ASR ||
         ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
          (size == AGX_SIZE_16 || I->shift ||
-          (I->op == AGX_OPCODE_IADD && I->src[1].neg && s == 0) ||
+          (I->op == AGX_OPCODE_IADD &&
+           ((I->src[1].neg && s == 0) ||
+            (has_late_round(ctx) &&
+             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+              I->src[1].type == AGX_INDEX_IMMEDIATE)))) ||
           (I->op == AGX_OPCODE_IMAD &&
-           (s == 2 || (I->nr_srcs == 3 &&
-                       I->src[2].type == AGX_INDEX_IMMEDIATE)))))))
+           (s == 2 ||
+            (I->nr_srcs == 3 &&
+             (I->src[0].type == AGX_INDEX_IMMEDIATE ||
+              I->src[1].type == AGX_INDEX_IMMEDIATE ||
+              I->src[2].type == AGX_INDEX_IMMEDIATE))))))))
       return false;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);

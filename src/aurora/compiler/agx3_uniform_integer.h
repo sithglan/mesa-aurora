@@ -23,6 +23,7 @@ enum agx3_uniform_integer_op {
 };
 enum agx3_uniform_integer_kind {
    AGX3_UI_ZERO = 1,
+   AGX3_UI_IMMEDIATE = 1,
    AGX3_UI_REGISTER = 2,
    AGX3_UI_UNIFORM = 3,
 };
@@ -53,24 +54,26 @@ agx3_uniform_integer_operands_valid(enum agx_isa_encoding enc,
       d->src[0].kind == AGX3_UI_REGISTER && d->src[1].kind == AGX3_UI_UNIFORM;
 
    if (enc == AGX_ISA_ENCODING_AGX3C) {
+      const bool bin_uni_imm =
+         (d->src[0].kind == AGX3_UI_UNIFORM &&
+          d->src[1].kind == AGX3_UI_IMMEDIATE) ||
+         (d->src[0].kind == AGX3_UI_IMMEDIATE &&
+          d->src[1].kind == AGX3_UI_UNIFORM);
       if (d->shift)
          return (d->op == AGX3_UI_ADD || d->op == AGX3_UI_SUB) &&
-                d->shift <= 4 && (uniform_first || uniform_second);
+                d->shift <= 4 &&
+                (uniform_first || uniform_second || bin_uni_imm);
       if (d->op >= AGX3_UI_AND)
-         return uniform_first || uniform_second;
+         return uniform_first || uniform_second || bin_uni_imm;
       if (d->op == AGX3_UI_MAD) {
-         const bool uniform_addend =
-            d->src[0].kind == AGX3_UI_REGISTER &&
-            d->src[1].kind == AGX3_UI_REGISTER &&
-            d->src[2].kind == AGX3_UI_UNIFORM;
-         return uniform_addend ||
-                ((uniform_first || uniform_second) &&
-                 (d->src[2].kind == AGX3_UI_REGISTER ||
-                  d->src[2].kind == AGX3_UI_UNIFORM ||
-                  d->src[2].kind == AGX3_UI_ZERO));
+         const bool m0_uni = d->src[0].kind == AGX3_UI_UNIFORM;
+         const bool m1_uni = d->src[1].kind == AGX3_UI_UNIFORM;
+         const bool m2_uni = d->src[2].kind == AGX3_UI_UNIFORM;
+         const bool m_valid = !(m0_uni && m1_uni);
+         return m_valid && (m0_uni || m1_uni || m2_uni);
       }
       return (d->op == AGX3_UI_ADD || d->op == AGX3_UI_SUB) &&
-             (uniform_first || uniform_second);
+             (uniform_first || uniform_second || bin_uni_imm);
    }
 
    if (enc != AGX_ISA_ENCODING_AGX3B)
