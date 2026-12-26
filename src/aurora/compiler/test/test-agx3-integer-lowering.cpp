@@ -477,6 +477,64 @@ TEST(AGX3UniformInteger, M5ExtendedFormsAndAgx3dTranscode)
          memcpy(d.src, shapes[s], sizeof(d.src));
          check_encode_and_transcode(d, AGX3_MN_imadd32);
       }
+
+      /* 16-bit and 32-bit uniform + 8-bit immediate forms for iadd32, isub32,
+       * imadd32, and bitwise ops on AGX3C + AGX3D transcode. */
+      agx3_uniform_integer_src imm0 = {AGX3_UI_IMMEDIATE, 0xab, false, false};
+      agx3_uniform_integer_src imm1 = {AGX3_UI_IMMEDIATE, 0x37, false, false};
+      for (auto op : {AGX3_UI_ADD, AGX3_UI_SUB}) {
+         for (bool u_first : {false, true}) {
+            for (uint8_t shift : {uint8_t(0), uint8_t(2)}) {
+               agx3_uniform_integer_desc d = {};
+               d.op = op;
+               d.half = half;
+               d.dest = half ? 9 : 8;
+               d.shift = shift;
+               d.wait_mask = 0x55;
+               d.src[0] = u_first ? u0 : imm0;
+               d.src[1] = u_first ? imm0 : u0;
+               check_encode_and_transcode(
+                  d, op == AGX3_UI_SUB ? AGX3_MN_isub32 : AGX3_MN_iadd32);
+            }
+         }
+      }
+      agx3_uniform_integer_src mad_imm_shapes[6][3] = {
+         {r0, imm0, u1},
+         {u0, imm0, r1},
+         {imm0, u0, r1},
+         {r0, u0, imm1},
+         {u0, imm0, u1},
+         {u0, imm0, imm1},
+      };
+      for (unsigned s = 0; s < 6; ++s) {
+         SCOPED_TRACE(testing::Message()
+                      << "half=" << half << " mad_imm_shape=" << s);
+         agx3_uniform_integer_desc d = {};
+         d.op = AGX3_UI_MAD;
+         d.half = half;
+         d.dest = half ? 9 : 8;
+         d.wait_mask = 0x3c;
+         memcpy(d.src, mad_imm_shapes[s], sizeof(d.src));
+         check_encode_and_transcode(d, AGX3_MN_imadd32);
+      }
+      const std::pair<agx3_uniform_integer_op, agx3_mnemonic> bit_ops[] = {
+         {AGX3_UI_AND, AGX3_MN_bit_and},
+         {AGX3_UI_OR, AGX3_MN_bit_or},
+         {AGX3_UI_XOR, AGX3_MN_bit_xor},
+         {AGX3_UI_ANDC, AGX3_MN_bit_andc},
+      };
+      for (const auto &bo : bit_ops) {
+         for (bool u_first : {false, true}) {
+            agx3_uniform_integer_desc d = {};
+            d.op = bo.first;
+            d.half = half;
+            d.dest = half ? 9 : 8;
+            d.wait_mask = 0x11;
+            d.src[0] = u_first ? u0 : imm0;
+            d.src[1] = u_first ? imm0 : u0;
+            check_encode_and_transcode(d, bo.second);
+         }
+      }
    }
 }
 

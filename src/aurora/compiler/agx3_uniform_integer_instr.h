@@ -80,15 +80,19 @@ agx3_uniform_integer_for_encoding(enum agx_isa_encoding enc,
    for (unsigned i = 0; i < count; ++i) {
       const unsigned s = order[i];
       const agx_index src = I->src[s];
-      const bool zero = I->op == AGX_OPCODE_IMAD && i == 2 &&
-                        src.type == AGX_INDEX_IMMEDIATE && src.value == 0;
+      const bool imm =
+         src.type == AGX_INDEX_IMMEDIATE &&
+         (enc == AGX_ISA_ENCODING_AGX3C
+             ? src.value <= 255
+             : (I->op == AGX_OPCODE_IMAD && i == 2 && src.value == 0));
       if (src.memory || src.abs ||
           (src.neg && !(I->op == AGX_OPCODE_IADD && s == 1)) ||
           (post_ra && src.kill) || (src.cache && src.discard) ||
-          agx_channels(src) != 1 || (!zero && src.size != I->dest[0].size))
+          agx_channels(src) != 1 || (!imm && src.size != I->dest[0].size))
          return false;
-      if (zero) {
-         d->src[i].kind = AGX3_UI_ZERO;
+      if (imm) {
+         d->src[i].kind = AGX3_UI_IMMEDIATE;
+         d->src[i].value = src.value;
       } else if (src.type == AGX_INDEX_UNIFORM) {
          if (src.value >= 512 || (!d->half && (src.value & 1)) || src.cache ||
              src.discard)

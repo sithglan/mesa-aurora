@@ -4,11 +4,14 @@
 #include "agx3_binder.h"
 
 static bool
-source_valid(struct agx3_uniform_integer_src s, bool half, bool addend,
+source_valid(struct agx3_uniform_integer_src s, bool m5, bool half, bool addend,
               unsigned gprs)
 {
-   if (s.kind == AGX3_UI_ZERO)
-      return addend && !s.value && !s.cache && !s.discard;
+   if (s.kind == AGX3_UI_IMMEDIATE) {
+      if (s.cache || s.discard)
+         return false;
+      return m5 ? s.value <= 255 : (addend && !s.value);
+   }
    if (s.kind != AGX3_UI_REGISTER && s.kind != AGX3_UI_UNIFORM)
       return false;
    if (s.value >=
@@ -39,7 +42,7 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    struct agx3_uniform_integer_src src[3];
    memcpy(src, d->src, sizeof(src));
    for (unsigned i = 0; i < count; ++i)
-      if (!source_valid(src[i], d->half, mad && i == 2, gprs))
+      if (!source_valid(src[i], m5, d->half, mad && i == 2, gprs))
          return false;
 
    /* Canonicalize commutative AGX3B forms with a uniform multiplier or
