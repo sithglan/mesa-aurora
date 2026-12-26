@@ -12933,18 +12933,27 @@ TEST(NativeForms, AGX3CDeviceLoadByteRangeAndOrdering)
 
    /* 2. Direct AGX IR pass check: `hi` and `lo` stay unconsumed across an
     * intervening ALU op, so `agx3_order_fragment_device_loads` itself must
-    * hoist `lo` ahead of `hi` (on both AGX3C and AGX3B compute even with
+    * hoist `lo` ahead of `hi` (on AGX3C, AGX3B, and G18G compute even with
     * m5_hoist_window == 0) while clearing its live table at the coherent store
     * so `after` does not cross it. */
-   for (const enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3C, AGX_ISA_ENCODING_AGX3B}) {
-      SCOPED_TRACE(enc);
+   struct order_target {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   };
+   static const order_target targets[] = {
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+   for (const order_target &tgt : targets) {
+      SCOPED_TRACE(tgt.chip);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = enc;
-      key.dev.chip = enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P
-                                                   : AGX_CHIP_G17S;
+      key.dev.encoding = tgt.enc;
+      key.dev.chip = tgt.chip;
+      key.dev.emit_agx3d = tgt.emit_agx3d;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->m5_hoist_window = 0;

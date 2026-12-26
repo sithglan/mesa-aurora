@@ -19433,8 +19433,7 @@ agx3_order_fragment_device_loads(agx_context *ctx)
 {
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return false;
-   if (((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         !ctx->key->dev.emit_agx3d) ||
+   if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
        !ctx->is_preamble &&
        (ctx->stage == MESA_SHADER_VERTEX ||
@@ -20594,7 +20593,7 @@ agx3_order_fragment_device_loads_after_ra(agx_context *ctx)
       return;
    const bool agx3c_gen = (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-                          !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+                          !ctx->is_preamble &&
                           (ctx->stage == MESA_SHADER_VERTEX ||
                            ctx->stage == MESA_SHADER_FRAGMENT ||
                            ctx->stage == MESA_SHADER_COMPUTE);
