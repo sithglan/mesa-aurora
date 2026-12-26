@@ -2257,6 +2257,373 @@ factor_fp_loop_ffma_inv_mul(nir_shader *shader, nir_loop *loop)
 }
 
 static bool
+phi_only_used_by_single_in_loop_and_outside(nir_phi_instr *phi,
+                                             nir_instr *in_user,
+                                             nir_loop *loop,
+                                             nir_block *exit_blk)
+{
+   unsigned in_uses = 0, out_uses = 0;
+   nir_foreach_use_including_if(src, &phi->def) {
+      if (nir_src_is_if(src)) {
+         if (block_in_loop(nir_src_get_block(src), loop))
+            return false;
+         if (!nir_block_dominates(exit_blk, nir_src_get_block(src)))
+            return false;
+         out_uses++;
+         continue;
+      }
+      nir_instr *u = nir_src_use_instr(src);
+      if (block_in_loop(u->block, loop)) {
+         if (u != in_user || ++in_uses > 1)
+            return false;
+      } else {
+         if (!nir_block_dominates(exit_blk, u->block))
+            return false;
+         out_uses++;
+      }
+   }
+   return in_uses == 1 && out_uses >= 1;
+}
+
+static nir_def *
+find_top_tested_unit_trip_count(nir_loop *loop, nir_block *pre, nir_block *hdr,
+                                nir_block *body)
+{
+   /* Match brk_if from match_simple_top_tested_loop_structural(). */
+   struct exec_node *n0 = exec_list_get_head_raw(&loop->body);
+   nir_if *brk_if = nir_cf_node_as_if(exec_node_data(nir_cf_node, n0->next, node));
+   nir_block *tb = nir_cf_node_as_block(
+      exec_node_data(nir_cf_node, exec_list_get_head(&brk_if->then_list), node));
+   const bool then_breaks = nir_block_ends_in_break(tb);
+
+   nir_def *fallback_iv = NULL;
+
+   nir_foreach_phi(phi, hdr) {
+      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+         continue;
+      nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+      nir_phi_src *ps_body = nir_phi_get_src_from_block(phi, body);
+      if (!ps_pre || !ps_body)
+         continue;
+
+      /* Require iv starts at 0 and increments by +1 unconditionally in body. */
+      if (!scalar_is_const_val(nir_get_scalar(ps_pre->src.ssa, 0), 0, 32))
+         continue;
+
+      nir_instr *ni = nir_def_instr(ps_body->src.ssa);
+      if (ni->block != body || ni->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *nalu = nir_instr_as_alu(ni);
+      if (nalu->op != nir_op_iadd || nalu->def.num_components != 1 ||
+          nalu->def.bit_size != 32)
+         continue;
+
+      nir_scalar s0 = nir_scalar_chase_movs(
+         nir_get_scalar(nalu->src[0].src.ssa, nalu->src[0].swizzle[0]));
+      nir_scalar s1 = nir_scalar_chase_movs(
+         nir_get_scalar(nalu->src[1].src.ssa, nalu->src[1].swizzle[0]));
+      bool step_one =
+         (scalar_is_def(s0, &phi->def) && scalar_is_const_val(s1, 1, 32)) ||
+         (scalar_is_def(s1, &phi->def) && scalar_is_const_val(s0, 1, 32));
+      if (!step_one)
+         continue;
+
+      if (!fallback_iv)
+         fallback_iv = &phi->def;
+
+      /* Prefer the loop-invariant unsigned limit directly when exit condition
+       * is `iv >= limit` (breaks when then_breaks) or `iv < limit` (breaks in
+       * else arm), avoiding any live-range extension of `iv` and enabling CSE
+       * with post-loop `u2f32(limit)`. */
+      nir_scalar cond = nir_scalar_chase_movs(
+         nir_get_scalar(brk_if->condition.ssa, 0));
+      if (nir_scalar_is_alu(cond) && cond.def->num_components == 1) {
+         nir_alu_instr *calu = nir_def_as_alu(cond.def);
+         if ((then_breaks && calu->op == nir_op_uge) ||
+             (!then_breaks && calu->op == nir_op_ult)) {
+            nir_scalar c0 = nir_scalar_chase_movs(
+               nir_get_scalar(calu->src[0].src.ssa, calu->src[0].swizzle[0]));
+            nir_scalar c1 = nir_scalar_chase_movs(
+               nir_get_scalar(calu->src[1].src.ssa, calu->src[1].swizzle[0]));
+            if (scalar_is_def(c0, &phi->def) && c1.def->num_components == 1 &&
+                (nir_scalar_is_const(c1) || def_dominates_block(c1.def, pre)))
+               return c1.def;
+         }
+      }
+   }
+
+   return fallback_iv;
+}
+
+/* Hoist an unconditional loop-invariant additive bias out of a counted
+ * top-tested fast-math FP32 reduction:
+ *
+ *   for (uint i = 0; i < N; i++) {
+ *      acc += fma(a, b, inv_c);   // or acc = fma(a, b, acc + inv_c)
+ *                                 // or acc += x + inv_c
+ *   }
+ * ->
+ *   for (uint i = 0; i < N; i++) {
+ *      acc = fma(a, b, acc);      // or acc += x
+ *   }
+ *   acc_out = fma(float(iters), inv_c, acc);
+ *
+ * Eliminates 1 FP32 add per iteration with zero new loop phis and zero
+ * register-pressure growth. */
+static bool
+hoist_fp_loop_add_bias(nir_shader *shader, nir_loop *loop)
+{
+   if (!fp_mac_allowed_for_shader(shader))
+      return false;
+
+   nir_block *hdr = NULL, *body = NULL, *exit_blk = NULL;
+   if (!match_simple_top_tested_loop(loop, &hdr, &body, &exit_blk))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_ends_in_jump(pre) || nir_block_is_unreachable(exit_blk))
+      return false;
+
+   nir_def *iters_def = find_top_tested_unit_trip_count(loop, pre, hdr, body);
+   if (!iters_def)
+      return false;
+
+   bool progress = false;
+   nir_def *iters_f = NULL;
+   nir_builder b_exit = nir_builder_at(nir_after_phis(exit_blk));
+
+   nir_foreach_phi(phi, hdr) {
+      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+         continue;
+
+      nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+      nir_phi_src *ps_body = nir_phi_get_src_from_block(phi, body);
+      if (!ps_pre || !ps_body)
+         continue;
+
+      nir_def *upd_def = ps_body->src.ssa;
+      if (!list_is_singular(&upd_def->uses))
+         continue;
+
+      nir_instr *upd_instr = nir_def_instr(upd_def);
+      if (upd_instr->block != body || upd_instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *upd = nir_instr_as_alu(upd_instr);
+      if (upd->def.num_components != 1 || upd->def.bit_size != 32 ||
+          upd->fp_math_ctrl != nir_fp_fast_math)
+         continue;
+
+      nir_alu_instr *inner = NULL;
+      nir_instr *phi_in_user = NULL;
+      nir_scalar inv_c = {0};
+      nir_scalar fa = {0}, fb = {0}, var = {0};
+      bool is_fma = false;
+
+      if (upd->op == nir_op_fadd) {
+         nir_scalar u0 = nir_scalar_chase_movs(
+            nir_get_scalar(upd->src[0].src.ssa, upd->src[0].swizzle[0]));
+         nir_scalar u1 = nir_scalar_chase_movs(
+            nir_get_scalar(upd->src[1].src.ssa, upd->src[1].swizzle[0]));
+
+         if (scalar_is_def(u0, &phi->def) || scalar_is_def(u1, &phi->def)) {
+            /* Shape 1: fadd(phi, ffma(a, b, inv_c))
+             * Shape 3a: fadd(phi, fadd(var, inv_c)) */
+            nir_scalar other = scalar_is_def(u0, &phi->def) ? u1 : u0;
+            if (!nir_scalar_is_alu(other) || other.def->num_components != 1 ||
+                other.def->bit_size != 32 || !list_is_singular(&other.def->uses))
+               continue;
+            nir_alu_instr *in_alu = nir_def_as_alu(other.def);
+            if (in_alu->instr.block != body ||
+                in_alu->fp_math_ctrl != nir_fp_fast_math)
+               continue;
+
+            if (in_alu->op == nir_op_ffma) {
+               nir_scalar a = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[0].src.ssa, in_alu->src[0].swizzle[0]));
+               nir_scalar b = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[1].src.ssa, in_alu->src[1].swizzle[0]));
+               nir_scalar c = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[2].src.ssa, in_alu->src[2].swizzle[0]));
+               if (scalar_is_def(a, &phi->def) || scalar_is_def(b, &phi->def) ||
+                   scalar_is_def(c, &phi->def))
+                  continue;
+               if (!nir_scalar_is_const(c) && !def_dominates_block(c.def, pre))
+                  continue;
+               inner = in_alu;
+               phi_in_user = &upd->instr;
+               inv_c = c;
+               fa = a;
+               fb = b;
+               is_fma = true;
+            } else if (in_alu->op == nir_op_fadd) {
+               nir_scalar a = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[0].src.ssa, in_alu->src[0].swizzle[0]));
+               nir_scalar b = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[1].src.ssa, in_alu->src[1].swizzle[0]));
+               if (scalar_is_def(a, &phi->def) || scalar_is_def(b, &phi->def))
+                  continue;
+               bool inv0 = nir_scalar_is_const(a) || def_dominates_block(a.def, pre);
+               bool inv1 = nir_scalar_is_const(b) || def_dominates_block(b.def, pre);
+               if (inv0 == inv1)
+                  continue;
+               inner = in_alu;
+               phi_in_user = &upd->instr;
+               inv_c = inv0 ? a : b;
+               var = inv0 ? b : a;
+               is_fma = false;
+            } else {
+               continue;
+            }
+         } else {
+            /* Shape 3b: fadd(fadd(phi, inv_c), var) */
+            for (unsigned s = 0; s < 2 && !inner; ++s) {
+               nir_scalar cand = s == 0 ? u0 : u1;
+               nir_scalar rem = s == 0 ? u1 : u0;
+               if (!nir_scalar_is_alu(cand) || cand.def->num_components != 1 ||
+                   cand.def->bit_size != 32 || !list_is_singular(&cand.def->uses))
+                  continue;
+               nir_alu_instr *in_alu = nir_def_as_alu(cand.def);
+               if (in_alu->instr.block != body || in_alu->op != nir_op_fadd ||
+                   in_alu->fp_math_ctrl != nir_fp_fast_math)
+                  continue;
+               nir_scalar a = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[0].src.ssa, in_alu->src[0].swizzle[0]));
+               nir_scalar b = nir_scalar_chase_movs(
+                  nir_get_scalar(in_alu->src[1].src.ssa, in_alu->src[1].swizzle[0]));
+               nir_scalar c = {0};
+               if (scalar_is_def(a, &phi->def) && !scalar_is_def(b, &phi->def))
+                  c = b;
+               else if (scalar_is_def(b, &phi->def) && !scalar_is_def(a, &phi->def))
+                  c = a;
+               else
+                  continue;
+               if (!nir_scalar_is_const(c) && !def_dominates_block(c.def, pre))
+                  continue;
+               if (nir_scalar_is_const(rem) || def_dominates_block(rem.def, pre) ||
+                   scalar_is_def(rem, &phi->def))
+                  continue;
+               inner = in_alu;
+               phi_in_user = &in_alu->instr;
+               inv_c = c;
+               var = rem;
+               is_fma = false;
+            }
+            if (!inner)
+               continue;
+         }
+      } else if (upd->op == nir_op_ffma) {
+         /* Shape 2: ffma(a, b, fadd(phi, inv_c)) */
+         nir_scalar a = nir_scalar_chase_movs(
+            nir_get_scalar(upd->src[0].src.ssa, upd->src[0].swizzle[0]));
+         nir_scalar b = nir_scalar_chase_movs(
+            nir_get_scalar(upd->src[1].src.ssa, upd->src[1].swizzle[0]));
+         nir_scalar c = nir_scalar_chase_movs(
+            nir_get_scalar(upd->src[2].src.ssa, upd->src[2].swizzle[0]));
+         if (scalar_is_def(a, &phi->def) || scalar_is_def(b, &phi->def))
+            continue;
+         if (!nir_scalar_is_alu(c) || c.def->num_components != 1 ||
+             c.def->bit_size != 32 || !list_is_singular(&c.def->uses))
+            continue;
+         nir_alu_instr *in_alu = nir_def_as_alu(c.def);
+         if (in_alu->instr.block != body || in_alu->op != nir_op_fadd ||
+             in_alu->fp_math_ctrl != nir_fp_fast_math)
+            continue;
+         nir_scalar ia = nir_scalar_chase_movs(
+            nir_get_scalar(in_alu->src[0].src.ssa, in_alu->src[0].swizzle[0]));
+         nir_scalar ib = nir_scalar_chase_movs(
+            nir_get_scalar(in_alu->src[1].src.ssa, in_alu->src[1].swizzle[0]));
+         nir_scalar bias = {0};
+         if (scalar_is_def(ia, &phi->def) && !scalar_is_def(ib, &phi->def))
+            bias = ib;
+         else if (scalar_is_def(ib, &phi->def) && !scalar_is_def(ia, &phi->def))
+            bias = ia;
+         else
+            continue;
+         if (!nir_scalar_is_const(bias) && !def_dominates_block(bias.def, pre))
+            continue;
+         inner = in_alu;
+         phi_in_user = &in_alu->instr;
+         inv_c = bias;
+         fa = a;
+         fb = b;
+         is_fma = true;
+      } else {
+         continue;
+      }
+
+      if (nir_scalar_is_const(inv_c)) {
+         float fv = nir_scalar_as_float(inv_c);
+         if (!isfinite(fv) || fv == 0.0f)
+            continue;
+      }
+
+      if (!phi_only_used_by_single_in_loop_and_outside(phi, phi_in_user, loop,
+                                                       exit_blk))
+         continue;
+
+      /* Emit replacement update in `body` right before `upd`. */
+      nir_builder b_upd = nir_builder_at(nir_before_instr(&upd->instr));
+      nir_def *new_upd = NULL;
+      if (is_fma) {
+         nir_def *ad =
+            nir_scalar_is_const(fa)
+               ? nir_imm_float(&b_upd, nir_scalar_as_float(fa))
+               : (fa.def->num_components == 1
+                     ? fa.def
+                     : nir_channel(&b_upd, fa.def, fa.comp));
+         nir_def *bd =
+            nir_scalar_is_const(fb)
+               ? nir_imm_float(&b_upd, nir_scalar_as_float(fb))
+               : (fb.def->num_components == 1
+                     ? fb.def
+                     : nir_channel(&b_upd, fb.def, fb.comp));
+         new_upd = nir_ffma(&b_upd, ad, bd, &phi->def);
+      } else {
+         nir_def *vd = var.def->num_components == 1
+                          ? var.def
+                          : nir_channel(&b_upd, var.def, var.comp);
+         new_upd = nir_fadd(&b_upd, &phi->def, vd);
+      }
+      if (nir_def_instr(new_upd)->type == nir_instr_type_alu)
+         nir_def_as_alu(new_upd)->fp_math_ctrl = nir_fp_fast_math;
+
+      /* Emit post-loop bias addition `ffma(u2f32(iters), inv_c, phi)` once. */
+      if (!iters_f)
+         iters_f = nir_u2f32(&b_exit, iters_def);
+      nir_def *inv_def =
+         nir_scalar_is_const(inv_c)
+            ? nir_imm_float(&b_exit, nir_scalar_as_float(inv_c))
+            : (inv_c.def->num_components == 1
+                  ? inv_c.def
+                  : nir_channel(&b_exit, inv_c.def, inv_c.comp));
+      nir_def *res = nir_ffma(&b_exit, iters_f, inv_def, &phi->def);
+      if (nir_def_instr(res)->type == nir_instr_type_alu)
+         nir_def_as_alu(res)->fp_math_ctrl = nir_fp_fast_math;
+
+      /* Rewrite outside-loop uses of `phi` to `res`, keeping `new_upd` and
+       * `res` themselves pointing at `phi`. */
+      nir_instr *res_instr = nir_def_instr(res);
+      nir_instr *new_upd_instr = nir_def_instr(new_upd);
+      nir_foreach_use_including_if_safe(src, &phi->def) {
+         if (!nir_src_is_if(src)) {
+            nir_instr *u = nir_src_use_instr(src);
+            if (u == new_upd_instr || u == res_instr || u == phi_in_user)
+               continue;
+         }
+         nir_src_rewrite(src, res);
+      }
+
+      nir_src_rewrite(&ps_body->src, new_upd);
+      nir_instr_remove(&upd->instr);
+      nir_instr_remove(&inner->instr);
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool
 scalar_comp_used_elsewhere_in_loop(nir_scalar s, nir_instr *ignore_instr,
                                    nir_loop *loop)
 {
@@ -2675,11 +3042,15 @@ loop_has_mac_or_add_candidate(nir_loop *loop)
             nir_alu_instr *alu = nir_instr_as_alu(li);
             if ((alu->op == nir_op_ffma || alu->op == nir_op_fadd) &&
                 alu->fp_math_ctrl == nir_fp_fast_math) {
-               for (unsigned k = 0; k < 2; ++k) {
+               unsigned nsrc = alu->op == nir_op_ffma ? 3u : 2u;
+               for (unsigned k = 0; k < nsrc; ++k) {
                   nir_instr *si = nir_def_instr(alu->src[k].src.ssa);
-                  if (si->type == nir_instr_type_alu &&
-                      nir_instr_as_alu(si)->op == nir_op_fmul)
-                     return true;
+                  if (si->type == nir_instr_type_alu) {
+                     nir_op sop = nir_instr_as_alu(si)->op;
+                     if (sop == nir_op_fmul || sop == nir_op_fadd ||
+                         sop == nir_op_ffma)
+                        return true;
+                  }
                }
                if (++fp_phis >= 2)
                   return true;
@@ -2731,6 +3102,7 @@ process_cf_list(nir_shader *shader, struct exec_list *list)
          progress |= factor_loop_mac_reductions(shader, loop);
          progress |= factor_fp_loop_mac_reductions(shader, loop);
          progress |= factor_fp_loop_ffma_inv_mul(shader, loop);
+         progress |= hoist_fp_loop_add_bias(shader, loop);
          progress |= reassoc_unrolled_abel_chain(loop);
          break;
       }

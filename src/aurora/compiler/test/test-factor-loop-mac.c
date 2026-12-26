@@ -2066,6 +2066,132 @@ test_fp_loop_ffma_inv_mul_negatives(unsigned mode)
    ralloc_free(b.shader);
 }
 
+/* 29. Positive tests for hoist_fp_loop_add_bias():
+ *   mode=0: occ += ffma(x, 0.25f, 0.03125f) with uge(iv, limit) -> ffma(x, 0.25f, occ)
+ *   mode=1: occ = ffma(x, 0.25f, fadd(occ, bias_inv)) with ige(iv, limit) -> uses iv
+ *   mode=2: occ += fadd(x, 0.03125f) -> fadd(occ, x) */
+static void
+test_hoist_fp_loop_add_bias(unsigned mode)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "hoist_fp_loop_add_bias_%u", mode);
+
+   nir_def *base_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *bias_inv = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *occ_phi = make_phi(&b, pre, zero_f, 32);
+
+   nir_def *brk = mode == 1 ? nir_ige(&b, &iv_phi->def, n)
+                            : nir_uge(&b, &iv_phi->def, n);
+   nir_push_if(&b, brk);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2));
+   nir_def *x = nir_load_global(&b, 1, 32, nir_iadd(&b, base_ptr, off),
+                                .align_mul = 4);
+
+   nir_def *occ_next = NULL;
+   if (mode == 0) {
+      nir_def *t = nir_ffma(&b, x, nir_imm_float(&b, 0.25f),
+                            nir_imm_float(&b, 0.03125f));
+      occ_next = nir_fadd(&b, &occ_phi->def, t);
+   } else if (mode == 1) {
+      nir_def *t = nir_fadd(&b, &occ_phi->def, bias_inv);
+      occ_next = nir_ffma(&b, x, nir_imm_float(&b, 0.25f), t);
+   } else {
+      nir_def *t = nir_fadd(&b, x, nir_imm_float(&b, 0.03125f));
+      occ_next = nir_fadd(&b, &occ_phi->def, t);
+   }
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(occ_phi, body, occ_next);
+   nir_pop_loop(&b, loop);
+
+   nir_block *exit_blk = nir_cursor_current_block(b.cursor);
+   nir_store_global(&b, &occ_phi->def, base_ptr, .write_mask = 1, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before hoist_fp_loop_add_bias");
+   CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after hoist_fp_loop_add_bias");
+
+   if (mode == 2) {
+      CHECK(count_alu_op_in_block(body, nir_op_fadd) == 1);
+   } else {
+      CHECK(count_alu_op_in_block(body, nir_op_fadd) == 0);
+      CHECK(count_alu_op_in_block(body, nir_op_ffma) == 1);
+   }
+   CHECK(count_alu_op_in_block(exit_blk, nir_op_u2f32) == 1);
+   CHECK(count_alu_op_in_block(exit_blk, nir_op_ffma) == 1);
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   ralloc_free(b.shader);
+}
+
+/* 30. Negative tests for hoist_fp_loop_add_bias():
+ *   mode=0: exact FP on inner ffma
+ *   mode=1: multi-use inner ffma
+ *   mode=2: step != 1 induction variable (iv += 2)
+ *   mode=3: occ_phi used elsewhere in loop */
+static void
+test_hoist_fp_loop_add_bias_negatives(unsigned mode)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "hoist_fp_loop_add_bias_neg_%u", mode);
+
+   nir_def *base_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *occ_phi = make_phi(&b, pre, zero_f, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2));
+   nir_def *x = nir_load_global(&b, 1, 32, nir_iadd(&b, base_ptr, off),
+                                .align_mul = 4);
+
+   nir_def *t = nir_ffma(&b, x, nir_imm_float(&b, 0.25f),
+                         nir_imm_float(&b, 0.03125f));
+   if (mode == 0)
+      nir_def_as_alu(t)->fp_math_ctrl = nir_fp_exact;
+   if (mode == 1)
+      nir_store_global(&b, t, nir_iadd_imm(&b, base_ptr, 16), .write_mask = 1,
+                       .align_mul = 4);
+   if (mode == 3)
+      nir_store_global(&b, &occ_phi->def, nir_iadd_imm(&b, base_ptr, 20),
+                       .write_mask = 1, .align_mul = 4);
+   nir_def *occ_next = nir_fadd(&b, &occ_phi->def, t);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, mode == 2 ? 2 : 1);
+
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(occ_phi, body, occ_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &occ_phi->def, base_ptr, .write_mask = 1, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before hoist_fp_loop_add_bias_neg");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after hoist_fp_loop_add_bias_neg");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2135,6 +2261,12 @@ main(int argc, char **argv)
          test_fp_loop_ffma_inv_mul(m);
       for (unsigned m = 0; m < 4; ++m)
          test_fp_loop_ffma_inv_mul_negatives(m);
+   }
+   if (!only || strcmp(only, "fp_add_bias") == 0) {
+      for (unsigned m = 0; m < 3; ++m)
+         test_hoist_fp_loop_add_bias(m);
+      for (unsigned m = 0; m < 4; ++m)
+         test_hoist_fp_loop_add_bias_negatives(m);
    }
 
    if (failures) {
