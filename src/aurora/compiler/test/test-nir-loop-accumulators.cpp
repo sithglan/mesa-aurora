@@ -667,4 +667,190 @@ TEST(NirLoopAccumulators, MergesUnrolledConditionalAndDistinguishesSkipSpan)
    }
 }
 
+TEST(NirLoopAccumulators, MergePostLoopSummedFloatAccumulators)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "merge summed fp32");
+   b.fp_math_ctrl = nir_fp_fast_math;
+   nir_def *start = nir_imm_int(&b, 0);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *extra = nir_load_preamble(&b, 1, 32, .base = 2);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_phi_instr *h0 = nir_phi_instr_create(b.shader);
+   nir_phi_instr *h1 = nir_phi_instr_create(b.shader);
+   nir_phi_instr *h2 = nir_phi_instr_create(b.shader);
+   for (auto phi : {iv, h0, h1, h2})
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+   nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+   nir_def *f = nir_u2f32(&b, next_iv);
+   nir_def *d0 = nir_bcsel(&b, nir_flt(&b, f, nir_imm_float(&b, 2.0f)),
+                           nir_imm_float(&b, 0.0625f), zero);
+   nir_def *d1 = nir_bcsel(&b, nir_flt(&b, f, nir_imm_float(&b, 4.0f)),
+                           nir_imm_float(&b, 0.0625f), zero);
+   nir_def *d2 = nir_bcsel(&b, nir_flt(&b, f, nir_imm_float(&b, 6.0f)),
+                           nir_imm_float(&b, 0.0625f), zero);
+   nir_def *n0 = nir_fadd(&b, &h0->def, d0);
+   nir_def *n1 = nir_fadd(&b, &h1->def, d1);
+   nir_def *n2 = nir_fadd(&b, &h2->def, d2);
+
+   finish_loop_phi(loop, iv, start, next_iv);
+   finish_loop_phi(loop, h0, zero, n0);
+   finish_loop_phi(loop, h1, zero, n1);
+   finish_loop_phi(loop, h2, zero, n2);
+   nir_pop_loop(&b, loop);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, nir_fadd(&b, &h0->def, &h1->def),
+                                        &h2->def),
+                           extra);
+   nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before merge summed fp32");
+   EXPECT_TRUE(agx_nir_opt_loop_accumulators(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after merge summed fp32");
+
+   /* Header must drop from 4 phis (iv + h0 + h1 + h2) to 2 phis (iv + h0). */
+   unsigned hdr_phis = 0;
+   nir_foreach_phi(phi, nir_loop_first_block(loop))
+      hdr_phis++;
+   EXPECT_EQ(hdr_phis, 2u);
+   EXPECT_FALSE(agx_nir_opt_loop_accumulators(b.shader));
+   ralloc_free(b.shader);
+}
+
+TEST(NirLoopAccumulators, MergePostLoopSummedIntAndNegativeGuards)
+{
+   /* Exact 32-bit iadd accumulators merge even with non-zero inits and drop
+    * nsw/nuw flags on the combined adds. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "merge summed i32");
+      nir_def *start = nir_imm_int(&b, 0);
+      nir_def *init_a = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *init_b = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 4);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_phi_instr *a = nir_phi_instr_create(b.shader);
+      nir_phi_instr *c = nir_phi_instr_create(b.shader);
+      for (auto phi : {iv, a, c})
+         nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+      nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+      nir_def *na = nir_iadd(&b, &a->def, next_iv);
+      nir_def *nc = nir_iadd(&b, &c->def, nir_ishl_imm(&b, next_iv, 1));
+      nir_def_as_alu(na)->no_signed_wrap = true;
+      nir_def_as_alu(nc)->no_unsigned_wrap = true;
+
+      finish_loop_phi(loop, iv, start, next_iv);
+      finish_loop_phi(loop, a, init_a, na);
+      finish_loop_phi(loop, c, init_b, nc);
+      nir_pop_loop(&b, loop);
+
+      nir_def *sum = nir_iadd(&b, &a->def, &c->def);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_opt_loop_accumulators(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after merge summed i32");
+
+      unsigned hdr_phis = 0;
+      nir_foreach_phi(phi, nir_loop_first_block(loop))
+         hdr_phis++;
+      EXPECT_EQ(hdr_phis, 2u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: exact fp32 post-loop sum must NOT merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "exact fp32 no merge");
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *start = nir_imm_int(&b, 0);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_phi_instr *a = nir_phi_instr_create(b.shader);
+      nir_phi_instr *c = nir_phi_instr_create(b.shader);
+      for (auto phi : {iv, a, c})
+         nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+      nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+      nir_def *f = nir_u2f32(&b, next_iv);
+      nir_def *na = nir_fadd(&b, &a->def, f);
+      nir_def *nc = nir_fadd(&b, &c->def, nir_fmul_imm(&b, f, 2.0f));
+
+      finish_loop_phi(loop, iv, start, next_iv);
+      finish_loop_phi(loop, a, zero, na);
+      finish_loop_phi(loop, c, zero, nc);
+      nir_pop_loop(&b, loop);
+
+      b.fp_math_ctrl = nir_fp_exact;
+      nir_def *sum = nir_fadd(&b, &a->def, &c->def);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_loop_accumulators(b.shader));
+      nir_validate_shader(b.shader, "after exact fp32 no merge");
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: extra post-loop use of one accumulator must NOT merge. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multi use no merge");
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *start = nir_imm_int(&b, 0);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_phi_instr *a = nir_phi_instr_create(b.shader);
+      nir_phi_instr *c = nir_phi_instr_create(b.shader);
+      for (auto phi : {iv, a, c})
+         nir_def_init(&phi->instr, &phi->def, 1, 32);
+
+      nir_push_if(&b, nir_uge(&b, &iv->def, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+      nir_def *f = nir_u2f32(&b, next_iv);
+      nir_def *na = nir_fadd(&b, &a->def, f);
+      nir_def *nc = nir_fadd(&b, &c->def, nir_fmul_imm(&b, f, 2.0f));
+
+      finish_loop_phi(loop, iv, start, next_iv);
+      finish_loop_phi(loop, a, zero, na);
+      finish_loop_phi(loop, c, zero, nc);
+      nir_pop_loop(&b, loop);
+
+      nir_def *sum = nir_fadd(&b, &a->def, &c->def);
+      nir_store_global(&b, sum, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+      nir_store_global(&b, &a->def, nir_imm_int64(&b, 0x1004), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_loop_accumulators(b.shader));
+      nir_validate_shader(b.shader, "after multi use no merge");
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

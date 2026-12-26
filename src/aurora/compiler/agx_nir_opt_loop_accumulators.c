@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include <stddef.h>
 #include <string.h>
 #include "agx_nir.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 
@@ -622,6 +624,485 @@ merge_accumulators(nir_loop *loop)
    return progress;
 }
 
+static bool
+block_in_loop(const nir_block *blk, const nir_loop *loop)
+{
+   for (const nir_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+static bool
+block_nearest_loop_is(const nir_block *blk, const nir_loop *loop)
+{
+   for (const nir_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return n == &loop->cf_node;
+   }
+   return false;
+}
+
+static bool
+fp_sum_merge_allowed(const nir_shader *shader, unsigned bit_size)
+{
+   const unsigned mode = shader->info.float_controls_execution_mode;
+   return !nir_is_rounding_mode_rtz(mode, bit_size) &&
+          !nir_is_denorm_preserve(mode, bit_size) &&
+          !nir_is_denorm_flush_to_zero(mode, bit_size);
+}
+
+static bool
+instr_precedes_in_block(nir_instr *a, nir_instr *b)
+{
+   assert(a->block == b->block);
+   if (a == b)
+      return false;
+   for (nir_instr *cur = nir_instr_next(a); cur; cur = nir_instr_next(cur)) {
+      if (cur == b)
+         return true;
+   }
+   return false;
+}
+
+/* Require that combining deltas at the latest update in the block does not
+ * stretch live ranges across textures, memory operations, barriers, or a large
+ * span of intervening instructions. */
+static bool
+pure_short_span_between(nir_instr *first, nir_instr *last)
+{
+   assert(first->block == last->block);
+   unsigned steps = 0;
+   for (nir_instr *cur = nir_instr_next(first); cur && cur != last;
+        cur = nir_instr_next(cur)) {
+      if (++steps > 32u)
+         return false;
+      if (cur->type != nir_instr_type_alu &&
+          cur->type != nir_instr_type_load_const &&
+          cur->type != nir_instr_type_undef)
+         return false;
+   }
+   return true;
+}
+
+static bool
+is_matching_sum_alu(const nir_instr *instr, nir_op op, unsigned bit_size)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != op || alu->def.num_components != 1 ||
+       alu->def.bit_size != bit_size)
+      return false;
+   if (op == nir_op_fadd && alu->fp_math_ctrl != nir_fp_fast_math)
+      return false;
+   return true;
+}
+
+static nir_def *
+build_sum_op(nir_builder *b, nir_op op, nir_def *x, nir_def *y)
+{
+   if (op == nir_op_fadd) {
+      nir_def *res = nir_fadd(b, x, y);
+      if (nir_def_instr(res)->type == nir_instr_type_alu)
+         nir_def_as_alu(res)->fp_math_ctrl = nir_fp_fast_math;
+      return res;
+   }
+   nir_def *res = nir_iadd(b, x, y);
+   if (nir_def_instr(res)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_def_as_alu(res);
+      alu->no_signed_wrap = false;
+      alu->no_unsigned_wrap = false;
+   }
+   return res;
+}
+
+static nir_def *
+build_balanced_sum(nir_builder *b, nir_op op, nir_def **vals, unsigned count)
+{
+   assert(count >= 1);
+   if (count == 1)
+      return vals[0];
+   nir_def *tmp[64];
+   assert(count <= ARRAY_SIZE(tmp));
+   for (unsigned i = 0; i < count; ++i)
+      tmp[i] = vals[i];
+   while (count > 1) {
+      unsigned out = 0;
+      for (unsigned i = 0; i + 1 < count; i += 2)
+         tmp[out++] = build_sum_op(b, op, tmp[i], tmp[i + 1]);
+      if (count & 1)
+         tmp[out++] = tmp[count - 1];
+      count = out;
+   }
+   return tmp[0];
+}
+
+struct sum_acc_cand {
+   nir_phi_instr *phi;
+   nir_alu_instr *upd;
+   nir_alu_instr *root;
+   nir_block *upd_blk;
+   nir_block *sum_blk;
+   nir_def *init;
+   nir_scalar delta;
+   nir_op op;
+   uint8_t bit_size;
+   bool used;
+};
+
+static bool
+collect_sum_tree_leaves(nir_alu_instr *node, nir_block *sum_blk, nir_op op,
+                        unsigned bit_size, nir_def *const *group_phis,
+                        unsigned group_len, unsigned *matched_mask,
+                        nir_def **other_leaves, unsigned *num_other,
+                        unsigned max_other, nir_instr **dead_nodes,
+                        unsigned *num_dead, unsigned max_dead)
+{
+   if (*num_dead >= max_dead)
+      return false;
+   dead_nodes[(*num_dead)++] = &node->instr;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      nir_scalar sc = nir_get_scalar(node->src[s].src.ssa, node->src[s].swizzle[0]);
+      nir_def *d = sc.def;
+
+      bool is_group = false;
+      if (d->num_components == 1) {
+         for (unsigned g = 0; g < group_len; ++g) {
+            if (d == group_phis[g]) {
+               if (*matched_mask & (1u << g))
+                  return false;
+               *matched_mask |= (1u << g);
+               is_group = true;
+               break;
+            }
+         }
+      }
+      if (is_group)
+         continue;
+
+      nir_instr *di = nir_def_instr(d);
+      if (d->num_components == 1 && di->block == sum_blk &&
+          list_is_singular(&d->uses) &&
+          is_matching_sum_alu(di, op, bit_size)) {
+         if (!collect_sum_tree_leaves(nir_instr_as_alu(di), sum_blk, op,
+                                      bit_size, group_phis, group_len,
+                                      matched_mask, other_leaves, num_other,
+                                      max_other, dead_nodes, num_dead,
+                                      max_dead))
+            return false;
+      } else {
+         if (d->num_components != 1 || *num_other >= max_other)
+            return false;
+         other_leaves[(*num_other)++] = d;
+      }
+   }
+   return true;
+}
+
+static bool
+def_is_additive_zero(nir_def *def, nir_op op)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(def, 0));
+   if (!nir_scalar_is_const(s))
+      return false;
+   if (op == nir_op_iadd)
+      return nir_scalar_as_uint(s) == 0;
+   /* +0.0f / +0.0h has all-zero bit pattern. */
+   return nir_scalar_as_uint(s) == 0;
+}
+
+/*
+ * Merge distinct loop-carried additive accumulators (`fadd` under fast-math or
+ * exact modular `iadd`) whose only post-loop consumption is a shared sum tree:
+ *
+ *   a = init_a; b = init_b;
+ *   for (...) { a += da; b += db; }
+ *   sum = a + b;
+ * ->
+ *   ab = init_a + init_b;
+ *   for (...) { ab += (da + db); }
+ *   sum = ab;
+ *
+ * Summing the deltas independently before adding into the single accumulator
+ * keeps the loop-carried dependency chain at one op per iteration and the
+ * in-loop ALU count unchanged, while cutting live-across-loop register
+ * pressure by (k - 1) full accumulators and removing (k - 1) post-loop adds.
+ */
+static bool
+merge_summed_accumulators(nir_shader *shader, nir_loop *loop)
+{
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_block *exit_blk = nir_loop_successor_block(loop);
+   if (nir_block_num_preds(hdr) != 2 ||
+       nir_block_is_unreachable(pre) || nir_block_ends_in_jump(pre) ||
+       nir_block_is_unreachable(latch) || nir_block_ends_in_jump(latch) ||
+       nir_block_is_unreachable(exit_blk))
+      return false;
+
+   nir_instr *first_instr = nir_block_first_instr(hdr);
+   if (!first_instr || first_instr->type != nir_instr_type_phi)
+      return false;
+   nir_instr *second_instr = nir_instr_next(first_instr);
+   if (!second_instr || second_instr->type != nir_instr_type_phi)
+      return false;
+
+   struct sum_acc_cand cands[64];
+   unsigned ncands = 0;
+
+   nir_foreach_phi(phi, hdr) {
+      if (ncands >= ARRAY_SIZE(cands))
+         break;
+      const unsigned bit_size = phi->def.bit_size;
+      if (phi->def.num_components != 1 || (bit_size != 16 && bit_size != 32))
+         continue;
+
+      nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+      nir_phi_src *ps_latch = nir_phi_get_src_from_block(phi, latch);
+      if (!ps_pre || !ps_latch)
+         continue;
+
+      nir_def *upd_def = ps_latch->src.ssa;
+      if (!list_is_singular(&upd_def->uses))
+         continue;
+
+      nir_instr *upd_instr = nir_def_instr(upd_def);
+      if (upd_instr->type != nir_instr_type_alu ||
+          !block_nearest_loop_is(upd_instr->block, loop) ||
+          !nir_block_dominates(upd_instr->block, latch))
+         continue;
+
+      nir_alu_instr *upd = nir_instr_as_alu(upd_instr);
+      if (upd->def.num_components != 1 || upd->def.bit_size != bit_size)
+         continue;
+
+      const nir_op op = upd->op;
+      if (op == nir_op_fadd) {
+         if (upd->fp_math_ctrl != nir_fp_fast_math ||
+             !fp_sum_merge_allowed(shader, bit_size))
+            continue;
+         nir_scalar init_s = nir_scalar_chase_movs(nir_get_scalar(ps_pre->src.ssa, 0));
+         if (nir_scalar_is_const(init_s) && !isfinite(nir_scalar_as_float(init_s)))
+            continue;
+      } else if (op != nir_op_iadd) {
+         continue;
+      }
+
+      nir_scalar s0 = nir_get_scalar(upd->src[0].src.ssa, upd->src[0].swizzle[0]);
+      nir_scalar s1 = nir_get_scalar(upd->src[1].src.ssa, upd->src[1].swizzle[0]);
+      nir_scalar delta;
+      if (s0.def == &phi->def && s1.def != &phi->def)
+         delta = s1;
+      else if (s1.def == &phi->def && s0.def != &phi->def)
+         delta = s0;
+      else
+         continue;
+
+      /* Require exactly 2 uses of phi: `upd` inside loop and 1 matching sum
+       * ALU outside the loop (dominated by exit_blk). */
+      nir_alu_instr *out_alu = NULL;
+      unsigned in_uses = 0, out_uses = 0;
+      bool uses_ok = true;
+      nir_foreach_use_including_if(src, &phi->def) {
+         if (nir_src_is_if(src)) {
+            uses_ok = false;
+            break;
+         }
+         nir_instr *u = nir_src_use_instr(src);
+         if (block_in_loop(u->block, loop)) {
+            if (u != upd_instr || ++in_uses > 1) {
+               uses_ok = false;
+               break;
+            }
+         } else {
+            if (++out_uses > 1 || !nir_block_dominates(exit_blk, u->block) ||
+                !is_matching_sum_alu(u, op, bit_size)) {
+               uses_ok = false;
+               break;
+            }
+            out_alu = nir_instr_as_alu(u);
+         }
+      }
+      if (!uses_ok || in_uses != 1 || out_uses != 1 || !out_alu)
+         continue;
+
+      /* Walk up single-use matching sum nodes in out_alu->instr.block to the
+       * root of this post-loop sum tree. */
+      nir_block *sum_blk = out_alu->instr.block;
+      nir_alu_instr *root = out_alu;
+      while (list_is_singular(&root->def.uses)) {
+         nir_src *us = list_first_entry(&root->def.uses, nir_src, use_link);
+         if (nir_src_is_if(us))
+            break;
+         nir_instr *ui = nir_src_use_instr(us);
+         if (ui->block != sum_blk || !is_matching_sum_alu(ui, op, bit_size))
+            break;
+         root = nir_instr_as_alu(ui);
+      }
+
+      cands[ncands++] = (struct sum_acc_cand){
+         .phi = phi,
+         .upd = upd,
+         .root = root,
+         .upd_blk = upd_instr->block,
+         .sum_blk = sum_blk,
+         .init = ps_pre->src.ssa,
+         .delta = delta,
+         .op = op,
+         .bit_size = (uint8_t)bit_size,
+         .used = false,
+      };
+   }
+
+   if (ncands < 2)
+      return false;
+
+   bool progress = false;
+
+   for (unsigned i = 0; i < ncands; ++i) {
+      if (cands[i].used)
+         continue;
+
+      unsigned grp[32];
+      unsigned ngrp = 0;
+      for (unsigned j = i; j < ncands && ngrp < ARRAY_SIZE(grp); ++j) {
+         if (cands[j].used)
+            continue;
+         if (cands[j].root == cands[i].root &&
+             cands[j].upd_blk == cands[i].upd_blk &&
+             cands[j].op == cands[i].op &&
+             cands[j].bit_size == cands[i].bit_size) {
+            grp[ngrp++] = j;
+         }
+      }
+      if (ngrp < 2)
+         continue;
+
+      /* Sort group members in program order of their in-loop updates. */
+      for (unsigned a = 1; a < ngrp; ++a) {
+         unsigned key = grp[a];
+         unsigned b = a;
+         while (b > 0 && instr_precedes_in_block(&cands[key].upd->instr,
+                                                 &cands[grp[b - 1]].upd->instr)) {
+            grp[b] = grp[b - 1];
+            b--;
+         }
+         grp[b] = key;
+      }
+
+      /* Partition into contiguous clusters with no mem/tex/long gaps between
+       * updates, merging any cluster of size >= 2. */
+      unsigned start = 0;
+      while (start < ngrp) {
+         unsigned end = start + 1;
+         while (end < ngrp &&
+                pure_short_span_between(&cands[grp[start]].upd->instr,
+                                        &cands[grp[end]].upd->instr)) {
+            end++;
+         }
+         const unsigned clen = end - start;
+         if (clen < 2) {
+            start = end;
+            continue;
+         }
+
+         nir_def *group_phis[32];
+         for (unsigned k = 0; k < clen; ++k)
+            group_phis[k] = &cands[grp[start + k]].phi->def;
+
+         nir_alu_instr *root = cands[grp[start]].root;
+         nir_block *sum_blk = cands[grp[start]].sum_blk;
+         const nir_op op = cands[grp[start]].op;
+         const unsigned bit_size = cands[grp[start]].bit_size;
+
+         unsigned matched_mask = 0;
+         nir_def *other_leaves[64];
+         unsigned num_other = 0;
+         nir_instr *dead_nodes[96];
+         unsigned num_dead = 0;
+         if (!collect_sum_tree_leaves(root, sum_blk, op, bit_size, group_phis,
+                                      clen, &matched_mask, other_leaves,
+                                      &num_other, ARRAY_SIZE(other_leaves),
+                                      dead_nodes, &num_dead,
+                                      ARRAY_SIZE(dead_nodes)) ||
+             matched_mask != ((1u << clen) - 1u)) {
+            start = end;
+            continue;
+         }
+
+         /* Mark used before rewriting. */
+         for (unsigned k = 0; k < clen; ++k)
+            cands[grp[start + k]].used = true;
+
+         struct sum_acc_cand *keep = &cands[grp[start]];
+         struct sum_acc_cand *last = &cands[grp[end - 1]];
+
+         /* 1. Combine preheader initializers. */
+         nir_builder b_pre = nir_builder_at(nir_after_block_before_jump(pre));
+         nir_def *nonzero_inits[32];
+         unsigned n_nz = 0;
+         for (unsigned k = 0; k < clen; ++k) {
+            nir_def *ini = cands[grp[start + k]].init;
+            if (!def_is_additive_zero(ini, op))
+               nonzero_inits[n_nz++] = ini;
+         }
+         nir_def *init_sum =
+            n_nz == 0 ? keep->init
+                      : build_balanced_sum(&b_pre, op, nonzero_inits, n_nz);
+         nir_phi_src *keep_pre = nir_phi_get_src_from_block(keep->phi, pre);
+         nir_src_rewrite(&keep_pre->src, init_sum);
+
+         /* 2. Sum deltas independently before adding once into keep->phi. */
+         nir_builder b_upd = nir_builder_at(nir_before_instr(&last->upd->instr));
+         nir_def *deltas[32];
+         for (unsigned k = 0; k < clen; ++k) {
+            nir_scalar ds = cands[grp[start + k]].delta;
+            deltas[k] = ds.def->num_components == 1
+                           ? ds.def
+                           : nir_channel(&b_upd, ds.def, ds.comp);
+         }
+         nir_def *delta_sum = build_balanced_sum(&b_upd, op, deltas, clen);
+         nir_def *merged_next =
+            build_sum_op(&b_upd, op, &keep->phi->def, delta_sum);
+         nir_phi_src *keep_latch = nir_phi_get_src_from_block(keep->phi, latch);
+         nir_src_rewrite(&keep_latch->src, merged_next);
+
+         /* 3. Replace post-loop sum tree with keep->phi (+ other_leaves). */
+         nir_builder b_sum = nir_builder_at(nir_before_instr(&root->instr));
+         nir_def *sum_terms[65];
+         unsigned n_terms = 0;
+         sum_terms[n_terms++] = &keep->phi->def;
+         for (unsigned k = 0; k < num_other; ++k)
+            sum_terms[n_terms++] = other_leaves[k];
+         nir_def *new_root = build_balanced_sum(&b_sum, op, sum_terms, n_terms);
+         nir_def_rewrite_uses(&root->def, new_root);
+
+         /* 4. Remove dead post-loop sum nodes top-down, then old updates and
+          *    merged phis so NIR remains immediately valid without DCE. */
+         for (unsigned d = 0; d < num_dead; ++d)
+            nir_instr_remove(dead_nodes[d]);
+         for (unsigned k = 0; k < clen; ++k)
+            nir_instr_remove(&cands[grp[start + k]].upd->instr);
+         for (unsigned k = 1; k < clen; ++k)
+            nir_instr_remove(&cands[grp[start + k]].phi->instr);
+
+         progress = true;
+         /* Only rewrite one cluster per root per pass iteration so root
+          * remains valid for any remaining clusters on the next iteration. */
+         break;
+      }
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_opt_loop_accumulators(nir_shader *shader)
 {
@@ -636,6 +1117,31 @@ agx_nir_opt_loop_accumulators(nir_shader *shader)
             iter_changed |= merge_accumulators(loop);
          changed |= iter_changed;
       } while (iter_changed && ++iter < 8);
+
+      /* Also check for distinct additive accumulators summed after the loop. */
+      bool has_multi_phi_loop = false;
+      nir_foreach_loop(loop, impl) {
+         nir_block *hdr = nir_loop_first_block(loop);
+         nir_instr *i0 = nir_block_first_instr(hdr);
+         if (i0 && i0->type == nir_instr_type_phi) {
+            nir_instr *i1 = nir_instr_next(i0);
+            if (i1 && i1->type == nir_instr_type_phi) {
+               has_multi_phi_loop = true;
+               break;
+            }
+         }
+      }
+      if (has_multi_phi_loop) {
+         nir_metadata_require(impl, nir_metadata_dominance);
+         unsigned sum_iter = 0;
+         bool sum_changed;
+         do {
+            sum_changed = false;
+            nir_foreach_loop(loop, impl)
+               sum_changed |= merge_summed_accumulators(shader, loop);
+            changed |= sum_changed;
+         } while (sum_changed && ++sum_iter < 4);
+      }
 
       progress |= nir_progress(changed, impl, nir_metadata_control_flow);
    }
